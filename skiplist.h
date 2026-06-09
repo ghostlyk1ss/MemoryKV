@@ -12,6 +12,8 @@
 #include <thread>
 #include "common.h"
 #include <climits>
+#include <atomic>
+#include <condition_variable>
 
 struct ReviveNode {
     long longexpire_time;
@@ -59,9 +61,13 @@ private:
     int element_count;
     std::shared_mutex mtx;
     std::priority_queue<ReviveNode, std::vector<ReviveNode>, std::greater<ReviveNode>> _m_heap;
-    std::mutex _heap_mtx; 
+    std::mutex _heap_mtx;
+    std::atomic<bool> stop_expire_{false};
+    std::thread expire_thread_;
+    std::mutex expire_cv_mtx_;
+    std::condition_variable expire_cv_;
     void active_expire_check() {
-        while (true) {
+        while (!stop_expire_.load(std::memory_order_acquire)) {
             long long now = current_time_ms();
             std::vector<std::string> keys_to_del;
 
@@ -80,7 +86,9 @@ private:
                     std::cout << "[主动清理] Key: " << key << " 已过期移除" << std::endl;
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            // 用条件变量等待，支持快速唤醒（配合 stop 时 notify）
+            std::unique_lock<std::mutex> cv_lock(expire_cv_mtx_);
+            expire_cv_.wait_for(cv_lock, std::chrono::milliseconds(2000));
         }
     }
 public:
@@ -89,10 +97,13 @@ public:
         V v{};
         header = new Node<K, V>(k, v, max_level);
         srand(time(0));
-        std::thread(&SkipList<K, V>::active_expire_check, this).detach();
+        expire_thread_ = std::thread(&SkipList<K, V>::active_expire_check, this);
     }
 
     ~SkipList() {
+        stop_expire_.store(true, std::memory_order_release);
+        expire_cv_.notify_one();  // 唤醒等待中的过期线程
+        if (expire_thread_.joinable()) expire_thread_.join();
         Node<K, V>* current = header;
         while (current) {
             Node<K, V>* next = current->forward[0]; 

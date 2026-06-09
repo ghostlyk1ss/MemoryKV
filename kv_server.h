@@ -88,8 +88,13 @@ private:
             std::ofstream aof_file("appendonly.aof", std::ios::app);
             if (aof_file.is_open()) {
                 for (const auto& line : buffer) {
-                    aof_file << line << "\n";
+                    aof_file << line;
                 }
+                // CRC32 校验行
+                std::string data;
+                for (const auto& line : buffer) data += line;
+                uint32_t checksum = crc32(data);
+                aof_file << "#CRC32:" << std::hex << checksum << "\n";
                 aof_file.flush();
                 aof_file.close();
             }
@@ -104,8 +109,13 @@ private:
         std::ofstream aof_file("appendonly.aof", std::ios::app);
         if (aof_file.is_open()) {
             for (const auto& line : buffer) {
-                aof_file << line << "\n";
+                aof_file << line;
             }
+            // 写入 CRC32 校验行
+            std::string data;
+            for (const auto& line : buffer) data += line;
+            uint32_t checksum = crc32(data);
+            aof_file << "#CRC32:" << std::hex << checksum << "\n";
             aof_file.flush();
             aof_file.close();
         }

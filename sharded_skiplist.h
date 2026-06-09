@@ -191,8 +191,21 @@ public:
         if (!aof_file.is_open()) return;
 
         std::string line;
+        std::string data_for_crc;  // 用于 CRC32 校验的数据
+        uint32_t stored_crc = 0;
+        bool has_crc = false;
+
         while (std::getline(aof_file, line)) {
-            // tab 分隔解析：CMD\targ1\targ2\t...
+            // 检查 CRC32 校验行
+            if (line.rfind("#CRC32:", 0) == 0) {
+                stored_crc = std::stoul(line.substr(7), nullptr, 16);
+                has_crc = true;
+                continue;
+            }
+            line += "\n";  // getline 去掉了 \n，加回来用于 CRC 计算
+            data_for_crc += line;
+
+            // tab 分隔解析：CMD\targ1\targ2\t...\n
             std::vector<std::string> f;
             size_t pos = 0;
             while (pos <= line.size()) {
@@ -221,6 +234,16 @@ public:
             }
         }
         aof_file.close();
+
+        // CRC32 校验验证
+        if (has_crc) {
+            uint32_t computed = crc32(data_for_crc);
+            if (computed != stored_crc) {
+                std::cerr << "[AOF] CRC32 校验失败! 文件可能已损坏 (stored="
+                          << std::hex << stored_crc << " computed=" << computed
+                          << "). 数据已尽力加载。" << std::dec << std::endl;
+            }
+        }
     }
 
     // ── 遍历 ─────────────────────────────────────────────────
