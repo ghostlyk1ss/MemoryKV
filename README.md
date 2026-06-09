@@ -73,6 +73,11 @@ redis-cli -p 6379 GET name
 | `FLUSHDB` | 清空所有数据 |
 | `BGREWRITEAOF` | 触发 AOF 重写（压缩日志） |
 | `SHUTDOWN [SAVE]` | 优雅关闭服务器（SAVE=强制保存） |
+| `SUBSCRIBE channel [...]` | 订阅频道 |
+| `UNSUBSCRIBE [channel ...]` | 退订频道（无参数=全部） |
+| `PUBLISH channel message` | 发布消息到频道 |
+| `PSUBSCRIBE pattern [...]` | 模式订阅（glob 匹配） |
+| `PUNSUBSCRIBE [pattern ...]` | 退订模式 |
 | `INCR key` | 整数值 +1（不存在则从 0 开始） |
 | `DECR key` | 整数值 -1 |
 | `INCRBY key N` | 整数值 +N |
@@ -281,6 +286,7 @@ MemoryKV/
 ├── sharded_skiplist.h   # Hash 分段锁包装器
 ├── kv_server.h          # epoll 服务端 + RESP 协议 + AOF 管理
 ├── replication.h        # 主从复制管理器
+├── pubsub.h             # 发布/订阅消息系统
 ├── thread_pool.h        # 工作线程池
 ├── sentinel.h           # Sentinel 自动故障转移
 ├── sentinel_main.cpp    # Sentinel 进程入口
