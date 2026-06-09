@@ -168,11 +168,11 @@ public:
             return;
         }
 
-        // 2. 生成快照
+        // 2. 生成快照（tab 分隔格式，值可含空格）
         std::ostringstream snap;
         db.foreach_valid([&snap](const std::string& key, const std::string& val, long long ttl_sec) {
-            snap << "SET " << key << " " << val;
-            if (ttl_sec > 0) snap << " EX " << ttl_sec;
+            snap << "SET\t" << key << "\t" << val;
+            if (ttl_sec > 0) snap << "\tEX\t" << ttl_sec;
             snap << "\n";
         });
         std::string snap_data = snap.str();
@@ -299,21 +299,34 @@ private:
 
     template<typename DB>
     static void apply_command(DB& db, const std::string& line) {
-        std::istringstream ss(line);
-        std::string cmd, key, val, ex_tag;
-        long long sec;
-        ss >> cmd;
-        if (cmd == "SET") {
-            ss >> key >> val;
-            bool has_ex = (ss >> ex_tag >> sec) && (ex_tag == "EX" || ex_tag == "ex");
-            db.insert_element(key, val, has_ex ? sec * 1000 : 0);
-        } else if (cmd == "DEL") {
-            ss >> key;
-            db.delete_element(key);
-        } else if (cmd == "EXPIRE") {
-            ss >> key >> sec;
-            db.set_expire(key, sec);
-        } else if (cmd == "FLUSHDB") {
+        // tab 分隔解析：CMD\targ1\targ2\t...
+        std::vector<std::string> f;
+        size_t pos = 0;
+        while (pos <= line.size()) {
+            size_t tab = line.find('\t', pos);
+            if (tab == std::string::npos) {
+                std::string last = line.substr(pos);
+                while (!last.empty() && (last.back() == '\n' || last.back() == '\r'))
+                    last.pop_back();
+                f.push_back(last);
+                break;
+            }
+            f.push_back(line.substr(pos, tab - pos));
+            pos = tab + 1;
+        }
+        if (f.empty()) return;
+
+        if (f[0] == "SET" && f.size() >= 3) {
+            long long ttl_ms = 0;
+            if (f.size() >= 5 && (f[3] == "EX" || f[3] == "ex")) {
+                ttl_ms = std::stoll(f[4]) * 1000;
+            }
+            db.insert_element(f[1], f[2], ttl_ms);
+        } else if (f[0] == "DEL" && f.size() >= 2) {
+            db.delete_element(f[1]);
+        } else if (f[0] == "EXPIRE" && f.size() >= 3) {
+            db.set_expire(f[1], std::stoll(f[2]));
+        } else if (f[0] == "FLUSHDB") {
             db.clear_all();
         }
     }

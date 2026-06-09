@@ -29,6 +29,38 @@ static void shutdown_signal_handler(int) {
     g_shutdown_requested.store(true, std::memory_order_release);
 }
 
+// ── AOF / 复制协议工具：tab 分隔的二进制安全格式 ──
+// 格式: CMD\targ1\targ2\t...\n
+// 优势: tab 在键值中极少出现，比空格分隔更安全
+inline std::string make_aof_line(const std::string& cmd,
+                                  const std::string& a1 = "",
+                                  const std::string& a2 = "",
+                                  const std::string& a3 = "") {
+    std::string line = cmd;
+    if (!a1.empty()) { line += "\t"; line += a1; }
+    if (!a2.empty()) { line += "\t"; line += a2; }
+    if (!a3.empty()) { line += "\t"; line += a3; }
+    return line + "\n";
+}
+
+inline std::vector<std::string> parse_aof_line(const std::string& line) {
+    std::vector<std::string> fields;
+    size_t pos = 0;
+    while (pos <= line.size()) {
+        size_t tab = line.find('\t', pos);
+        if (tab == std::string::npos) {
+            // last field: strip trailing \n if present
+            std::string f = line.substr(pos);
+            while (!f.empty() && (f.back() == '\n' || f.back() == '\r')) f.pop_back();
+            fields.push_back(f);
+            break;
+        }
+        fields.push_back(line.substr(pos, tab - pos));
+        pos = tab + 1;
+    }
+    return fields;
+}
+
 // ============================================================
 // AOF Writer：带缓冲区的异步追加写入器，解决并发写入的 Race Condition
 // ============================================================
@@ -131,9 +163,9 @@ public:
                 return;
             }
             db.foreach_valid([&out_file](const std::string& key, const std::string& val, long long ttl_sec) {
-                out_file << "SET " << key << " " << val;
+                out_file << "SET\t" << key << "\t" << val;
                 if (ttl_sec > 0) {
-                    out_file << " EX " << ttl_sec;
+                    out_file << "\tEX\t" << ttl_sec;
                 }
                 out_file << "\n";
             });
@@ -420,10 +452,14 @@ private:
                         if (et == "EX") ttl_ms = std::stoll(args[4]) * 1000;
                     }
                     db.insert_element(key, val, ttl_ms);
-                    std::string aof_line = "SET " + key + " " + val +
-                               (ttl_ms > 0 ? " EX " + std::to_string(ttl_ms / 1000) : "");
-                    aof.append(aof_line);
-                    replication.broadcast_write(aof_line + "\n");
+                    std::string line;
+                    if (ttl_ms > 0) {
+                        line = "SET\t" + key + "\t" + val + "\tEX\t" + std::to_string(ttl_ms / 1000) + "\n";
+                    } else {
+                        line = make_aof_line("SET", key, val);
+                    }
+                    aof.append(line);
+                    replication.broadcast_write(line);
                     if (!safe_send(conn, "+OK\r\n", 5)) return;
 
                 } else if (!cmd_skip && cmd == "GET" && args.size() >= 2) {
@@ -437,8 +473,9 @@ private:
 
                 } else if (!cmd_skip && cmd == "DEL" && args.size() >= 2) {
                     if (db.delete_element(args[1])) {
-                        aof.append("DEL " + args[1]);
-                        replication.broadcast_write("DEL " + args[1] + "\n");
+                        std::string line = make_aof_line("DEL", args[1]);
+                        aof.append(line);
+                        replication.broadcast_write(line);
                         if (!safe_send(conn, ":1\r\n", 4)) return;
                     } else {
                         if (!safe_send(conn, ":0\r\n", 4)) return;
@@ -468,9 +505,9 @@ private:
                 } else if (!cmd_skip && cmd == "EXPIRE" && args.size() >= 3) {
                     long long sec = std::stoll(args[2]);
                     if (db.set_expire(args[1], sec)) {
-                        std::string line = "EXPIRE " + args[1] + " " + std::to_string(sec);
+                        std::string line = make_aof_line("EXPIRE", args[1], std::to_string(sec));
                         aof.append(line);
-                        replication.broadcast_write(line + "\n");
+                        replication.broadcast_write(line);
                         if (!safe_send(conn, ":1\r\n", 4)) return;
                     } else {
                         if (!safe_send(conn, ":0\r\n", 4)) return;
@@ -496,9 +533,9 @@ private:
                     num += delta;
                     new_val = std::to_string(num);
                     db.insert_element(args[1], new_val, 0);
-                    std::string aof_line = "SET " + args[1] + " " + new_val;
-                    aof.append(aof_line);
-                    replication.broadcast_write(aof_line + "\n");
+                    std::string line = make_aof_line("SET", args[1], new_val);
+                    aof.append(line);
+                    replication.broadcast_write(line);
                     std::string r = ":" + std::to_string(num) + "\r\n";
                     if (!safe_send(conn, r.data(), r.size())) return;
 
@@ -506,9 +543,9 @@ private:
                 } else if (!cmd_skip && cmd == "MSET" && args.size() >= 3 && args.size() % 2 == 1) {
                     for (size_t i = 1; i < args.size(); i += 2) {
                         db.insert_element(args[i], args[i + 1], 0);
-                        std::string aof_line = "SET " + args[i] + " " + args[i + 1];
-                        aof.append(aof_line);
-                        replication.broadcast_write(aof_line + "\n");
+                        std::string line = make_aof_line("SET", args[i], args[i + 1]);
+                        aof.append(line);
+                        replication.broadcast_write(line);
                     }
                     if (!safe_send(conn, "+OK\r\n", 5)) return;
 
@@ -533,9 +570,9 @@ private:
                         old_val = args[2];
                     }
                     db.insert_element(args[1], old_val, 0);
-                    std::string aof_line = "SET " + args[1] + " " + old_val;
-                    aof.append(aof_line);
-                    replication.broadcast_write(aof_line + "\n");
+                    std::string line = make_aof_line("SET", args[1], old_val);
+                    aof.append(line);
+                    replication.broadcast_write(line);
                     std::string r = ":" + std::to_string(old_val.size()) + "\r\n";
                     if (!safe_send(conn, r.data(), r.size())) return;
 
@@ -555,8 +592,9 @@ private:
 
                 } else if (!cmd_skip && cmd == "FLUSHDB") {
                     db.clear_all();
-                    aof.append("FLUSHDB");
-                    replication.broadcast_write("FLUSHDB\n");
+                    std::string line = make_aof_line("FLUSHDB");
+                    aof.append(line);
+                    replication.broadcast_write(line);
                     if (!safe_send(conn, "+OK\r\n", 5)) return;
 
                 } else if (!cmd_skip && cmd == "DBSIZE") {
