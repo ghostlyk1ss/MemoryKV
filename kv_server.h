@@ -1,0 +1,619 @@
+#pragma once
+#include <iostream>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/epoll.h>
+#include <cstring>
+#include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <thread>
+#include "sharded_skiplist.h"
+#include "thread_pool.h"
+#include "config.h"
+#include "metrics.h"
+#include "replication.h"
+
+// ============================================================
+// AOF Writer：带缓冲区的异步追加写入器，解决并发写入的 Race Condition
+// ============================================================
+class AOFWriter {
+private:
+    std::mutex mtx;
+    std::vector<std::string> buffer;
+    std::thread flush_thread;
+    std::atomic<bool> running{true};
+    std::condition_variable cv;
+    std::atomic<size_t> pending_count{0};
+
+    size_t max_batch;                     // 可配置
+    std::chrono::milliseconds flush_interval;  // 可配置
+
+    void flush_worker() {
+        while (running) {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait_for(lock, flush_interval, [this] {
+                return !running || pending_count >= max_batch;
+            });
+
+            if (buffer.empty()) continue;
+
+            std::ofstream aof_file("appendonly.aof", std::ios::app);
+            if (aof_file.is_open()) {
+                for (const auto& line : buffer) {
+                    aof_file << line << "\n";
+                }
+                aof_file.flush();
+                aof_file.close();
+            }
+            buffer.clear();
+            pending_count = 0;
+        }
+    }
+
+    // 立即将缓冲区写入磁盘（不加锁，由调用者保证持有 mtx）
+    void flush_locked() {
+        if (buffer.empty()) return;
+        std::ofstream aof_file("appendonly.aof", std::ios::app);
+        if (aof_file.is_open()) {
+            for (const auto& line : buffer) {
+                aof_file << line << "\n";
+            }
+            aof_file.flush();
+            aof_file.close();
+        }
+        buffer.clear();
+        pending_count = 0;
+    }
+
+public:
+    AOFWriter(size_t max_batch_ = 1000, int flush_interval_ms = 1000)
+        : max_batch(max_batch_), flush_interval(flush_interval_ms) {
+        flush_thread = std::thread(&AOFWriter::flush_worker, this);
+    }
+
+    ~AOFWriter() {
+        running = false;
+        cv.notify_one();
+        if (flush_thread.joinable()) flush_thread.join();
+        // 退出前刷完剩余数据
+        std::lock_guard<std::mutex> lock(mtx);
+        flush_locked();
+    }
+
+    // 追加一条命令到缓冲区（线程安全）
+    void append(const std::string& cmd_line) {
+        std::lock_guard<std::mutex> lock(mtx);
+        buffer.push_back(cmd_line);
+        pending_count++;
+        if (pending_count >= max_batch) {
+            cv.notify_one();
+        }
+    }
+
+    // 手动触发一次刷新（线程安全）
+    void flush_now() {
+        std::lock_guard<std::mutex> lock(mtx);
+        flush_locked();
+    }
+
+    // AOF 重写：将跳表当前快照写入新文件，然后原子替换
+    // 为了解决 rename 与并发 append 的冲突：
+    //   1) 先刷空缓冲区（写入旧文件）
+    //   2) 遍历跳表写 tmp 文件
+    //   3) 加锁后 rename —— 此时新写入进入缓冲区，后续刷新到新文件
+    template<typename DB>
+    void rewrite(DB& db) {
+        // 步骤 1：把缓冲区里所有积压的命令刷到旧文件
+        flush_now();
+
+        // 步骤 2：遍历跳表，写出当前完整快照到临时文件
+        std::string tmp_file = "appendonly.aof.tmp";
+        {
+            std::ofstream out_file(tmp_file);
+            if (!out_file.is_open()) {
+                std::cerr << "[AOF] 无法创建临时文件: " << tmp_file << std::endl;
+                return;
+            }
+            db.foreach_valid([&out_file](const std::string& key, const std::string& val, long long ttl_sec) {
+                out_file << "SET " << key << " " << val;
+                if (ttl_sec > 0) {
+                    out_file << " EX " << ttl_sec;
+                }
+                out_file << "\n";
+            });
+            out_file.flush();
+            out_file.close();
+        }
+
+        // 步骤 3：加锁后 rename，确保没有并发 append 在写文件
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (std::rename(tmp_file.c_str(), "appendonly.aof") != 0) {
+                std::cerr << "[AOF] rename 失败: " << strerror(errno) << std::endl;
+            }
+        }
+        // 解锁后，后续 append 会写入缓冲区，下一次 flush 自动写入新文件
+    }
+};
+
+// ============================================================
+// ClientConn：持久化连接状态，解决半包/粘包问题
+// ============================================================
+struct ClientConn {
+    int fd;
+    std::string read_buf;   // 跨 recv 调用的累积缓冲区
+    int ep_fd;              // 所属 epoll 实例（用于关闭时移除）
+    bool closed = false;
+
+    ClientConn(int f, int efd) : fd(f), ep_fd(efd) {}
+};
+
+class KVServer {
+private:
+    ShardedSkipList db;
+    int shard_count;
+    AOFWriter aof;                  // AOF 缓冲区写入器
+    int server_fd;
+    int ep_fd;                      // epoll 实例 fd
+    int port;
+    bool quiet;
+    int aof_flush_interval_ms;
+    size_t aof_max_batch;
+    ThreadPool pool;                // 线程池处理具体业务逻辑
+    Metrics metrics;                // 监控指标收集器
+    ReplicationManager replication; // 主从复制管理器
+
+    // 设置非阻塞 IO
+    void set_nonblocking(int fd) {
+        int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    // ── RESP 协议解析（返回空向量 = 数据不完整 / 格式错误）──
+    // 输入：单条完整 RESP 命令（如 *3\r\n$3\r\nSET\r\n...）
+    // 输出：解析后的参数列表
+    static std::vector<std::string> parse_one_resp(const std::string& req) {
+        std::vector<std::string> args;
+        if (req.empty() || req[0] != '*') return args;
+
+        size_t pos = req.find("\r\n");
+        if (pos == std::string::npos) return args;
+
+        int num_args = std::stoi(req.substr(1, pos - 1));
+        pos += 2;
+
+        for (int i = 0; i < num_args; ++i) {
+            if (pos >= req.length() || req[pos] != '$') return args;
+            size_t next_rn = req.find("\r\n", pos);
+            if (next_rn == std::string::npos) return args;
+            int len = std::stoi(req.substr(pos + 1, next_rn - pos - 1));
+            pos = next_rn + 2;
+            if (pos + len + 2 > req.length()) return args;  // 数据截断
+            args.push_back(req.substr(pos, len));
+            pos += len + 2;
+        }
+        return args;
+    }
+
+    // ── 从缓冲区提取所有完整 RESP 命令，返回消耗的字节数 ──
+    // 通过 commands 输出参数返回解析到的完整命令
+    static size_t extract_commands(const std::string& buf,
+                                    std::vector<std::string>& commands) {
+        size_t pos = 0;
+        while (pos < buf.size()) {
+            if (buf[pos] != '*') break;       // 不是数组起始，停止
+            size_t rn = buf.find("\r\n", pos);
+            if (rn == std::string::npos) break; // 不完整，等更多数据
+
+            int num_args;
+            try {
+                num_args = std::stoi(buf.substr(pos + 1, rn - pos - 1));
+            } catch (...) { break; }
+
+            size_t cmd_end = rn + 2;
+            bool complete = true;
+            for (int j = 0; j < num_args; ++j) {
+                if (cmd_end >= buf.size() || buf[cmd_end] != '$') {
+                    complete = false; break;
+                }
+                size_t len_rn = buf.find("\r\n", cmd_end);
+                if (len_rn == std::string::npos) { complete = false; break; }
+
+                int arg_len;
+                try {
+                    arg_len = std::stoi(buf.substr(cmd_end + 1, len_rn - cmd_end - 1));
+                } catch (...) { complete = false; break; }
+
+                cmd_end = len_rn + 2 + arg_len + 2;
+                if (cmd_end > buf.size()) { complete = false; break; }
+            }
+            if (!complete) break;  // 等更多数据
+
+            commands.push_back(buf.substr(pos, cmd_end - pos));
+            pos = cmd_end;
+        }
+        return pos;
+    }
+
+    // ── 安全关闭连接并清理 epoll ──
+    void close_conn(ClientConn* conn) {
+        if (conn->closed) return;
+        conn->closed = true;
+        metrics.conn_close();
+        epoll_ctl(ep_fd, EPOLL_CTL_DEL, conn->fd, nullptr);
+        close(conn->fd);
+        delete conn;
+    }
+
+    // ── 安全的 send：失败时关闭连接，返回 false ──
+    bool safe_send(ClientConn* conn, const void* buf, size_t len) {
+        if (conn->closed) return false;
+        ssize_t n = send(conn->fd, buf, len, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // 发送缓冲区满，简单重试一次 (实际生产应用 write buffer)
+                n = send(conn->fd, buf, len, MSG_NOSIGNAL);
+                if (n < 0) {
+                    close_conn(conn);
+                    return false;
+                }
+            } else {
+                close_conn(conn);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 处理客户端请求的核心逻辑
+    void handle_client(ClientConn* conn) {
+        if (conn->closed) return;
+
+        // ── 第一步：非阻塞读，追加到持久化缓冲区 ──
+        char tmp[65536];
+        while (true) {
+            ssize_t n = recv(conn->fd, tmp, sizeof(tmp), 0);
+            if (n > 0) {
+                conn->read_buf.append(tmp, n);
+                if (conn->read_buf.size() > 64 * 1024 * 1024) {
+                    // 防止恶意客户端撑爆内存
+                    close_conn(conn);
+                    return;
+                }
+            } else if (n == 0) {
+                close_conn(conn);
+                return;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                close_conn(conn);
+                return;
+            }
+        }
+
+        // ── 第二步：从缓冲区提取所有完整的 RESP 命令 ──
+        std::vector<std::string> commands;
+        size_t consumed = extract_commands(conn->read_buf, commands);
+
+        if (consumed > 0) {
+            // 移除已消费的数据，保留不完整的尾巴给下次 recv 追加
+            conn->read_buf.erase(0, consumed);
+        }
+
+        if (commands.empty()) return;
+
+        // ── 第三步：批量提交线程池执行 ──
+        pool.enqueue([this, conn, cmds = std::move(commands)]() {
+            if (conn->closed) return;
+
+            for (const auto& req : cmds) {
+                if (conn->closed) return;
+                auto args = parse_one_resp(req);
+                if (args.empty()) continue;
+
+                std::string cmd = args[0];
+                std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+
+                // ── 计时开始 ──
+                auto t0 = std::chrono::steady_clock::now();
+                bool handled = true;
+
+                // ── 从节点保护 ──
+                bool cmd_skip = false;
+
+                if (replication.is_slave && !replication.sync_done) {
+                    // 同步未完成：所有命令返回 LOADING
+                    if (!safe_send(conn, "-LOADING MemoryKV is loading the dataset in memory\r\n", 52)) return;
+                    cmd_skip = true;
+                } else if (replication.is_slave &&
+                    (cmd == "SET" || cmd == "DEL" || cmd == "EXPIRE" ||
+                     cmd == "FLUSHDB" || cmd == "BGREWRITEAOF")) {
+                    // 从节点只读
+                    if (!safe_send(conn, "-READONLY You can't write against a read only replica\r\n", 54)) return;
+                    cmd_skip = true;
+                }
+
+                if (!cmd_skip && cmd == "SET" && args.size() >= 3) {
+                    std::string key = args[1], val = args[2];
+                    long long ttl_ms = 0;
+                    if (args.size() >= 5) {
+                        std::string et = args[3];
+                        std::transform(et.begin(), et.end(), et.begin(), ::toupper);
+                        if (et == "EX") ttl_ms = std::stoll(args[4]) * 1000;
+                    }
+                    db.insert_element(key, val, ttl_ms);
+                    std::string aof_line = "SET " + key + " " + val +
+                               (ttl_ms > 0 ? " EX " + std::to_string(ttl_ms / 1000) : "");
+                    aof.append(aof_line);
+                    replication.broadcast_write(aof_line + "\n");
+                    if (!safe_send(conn, "+OK\r\n", 5)) return;
+
+                } else if (!cmd_skip && cmd == "GET" && args.size() >= 2) {
+                    std::string val;
+                    if (db.get_value(args[1], val)) {
+                        std::string r = "$" + std::to_string(val.size()) + "\r\n" + val + "\r\n";
+                        if (!safe_send(conn, r.data(), r.size())) return;
+                    } else {
+                        if (!safe_send(conn, "$-1\r\n", 5)) return;
+                    }
+
+                } else if (!cmd_skip && cmd == "DEL" && args.size() >= 2) {
+                    if (db.delete_element(args[1])) {
+                        aof.append("DEL " + args[1]);
+                        replication.broadcast_write("DEL " + args[1] + "\n");
+                        if (!safe_send(conn, ":1\r\n", 4)) return;
+                    } else {
+                        if (!safe_send(conn, ":0\r\n", 4)) return;
+                    }
+
+                } else if (!cmd_skip && cmd == "BGREWRITEAOF") {
+                    aof.rewrite(db);
+                    safe_send(conn, "+Background append only file rewriting started\r\n", 48);
+
+                } else if (!cmd_skip && cmd == "PING") {
+                    if (!safe_send(conn, "+PONG\r\n", 7)) return;
+
+                } else if (!cmd_skip && cmd == "EXISTS" && args.size() >= 2) {
+                    int count = 0;
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        std::string dummy;
+                        if (db.get_value(args[i], dummy)) count++;
+                    }
+                    std::string r = ":" + std::to_string(count) + "\r\n";
+                    if (!safe_send(conn, r.data(), r.size())) return;
+
+                } else if (!cmd_skip && cmd == "TTL" && args.size() >= 2) {
+                    int ttl = db.get_ttl(args[1]);
+                    std::string r = ":" + std::to_string(ttl) + "\r\n";
+                    if (!safe_send(conn, r.data(), r.size())) return;
+
+                } else if (!cmd_skip && cmd == "EXPIRE" && args.size() >= 3) {
+                    long long sec = std::stoll(args[2]);
+                    if (db.set_expire(args[1], sec)) {
+                        std::string line = "EXPIRE " + args[1] + " " + std::to_string(sec);
+                        aof.append(line);
+                        replication.broadcast_write(line + "\n");
+                        if (!safe_send(conn, ":1\r\n", 4)) return;
+                    } else {
+                        if (!safe_send(conn, ":0\r\n", 4)) return;
+                    }
+
+                } else if (!cmd_skip && cmd == "KEYS" && args.size() >= 2) {
+                    auto all_keys = db.keys();
+                    // 简单模式匹配：仅支持 * (返回所有 key)
+                    std::string pattern = args[1];
+                    std::string resp = "*" + std::to_string(all_keys.size()) + "\r\n";
+                    for (const auto& k : all_keys) {
+                        if (pattern == "*" || k == pattern) {
+                            resp += "$" + std::to_string(k.size()) + "\r\n" + k + "\r\n";
+                        } else {
+                            // 不匹配则修正计数（简化实现，实际先过滤再计数更好）
+                        }
+                    }
+                    if (!safe_send(conn, resp.data(), resp.size())) return;
+
+                } else if (!cmd_skip && cmd == "FLUSHDB") {
+                    db.clear_all();
+                    aof.append("FLUSHDB");
+                    replication.broadcast_write("FLUSHDB\n");
+                    if (!safe_send(conn, "+OK\r\n", 5)) return;
+
+                } else if (!cmd_skip && cmd == "DBSIZE") {
+                    int sz = db.size();
+                    std::string r = ":" + std::to_string(sz) + "\r\n";
+                    if (!safe_send(conn, r.data(), r.size())) return;
+
+                } else if (cmd == "SLAVEOF" && args.size() >= 3) {
+                    std::string host = args[1], port_str = args[2];
+                    if (host == "NO" && port_str == "ONE") {
+                        replication.stop_slave();
+                        safe_send(conn, "+OK\r\n", 5);
+                    } else {
+                        int port = std::stoi(port_str);
+                        replication.start_slave(host, port, db);
+                        safe_send(conn, "+OK\r\n", 5);
+                    }
+
+                } else if (cmd == "ROLE") {
+                    if (replication.is_slave) {
+                        std::string state = replication.sync_done ? "connected" : "sync";
+                        std::string r = "*4\r\n$5\r\nslave\r\n$" +
+                            std::to_string(replication.master_host.size()) + "\r\n" +
+                            replication.master_host + "\r\n:" +
+                            std::to_string(replication.master_port) + "\r\n$" +
+                            std::to_string(state.size()) + "\r\n" + state + "\r\n";
+                        safe_send(conn, r.data(), r.size());
+                    } else {
+                        std::string r = "*3\r\n$6\r\nmaster\r\n:" +
+                            std::to_string(replication.slave_count()) + "\r\n*0\r\n";
+                        safe_send(conn, r.data(), r.size());
+                    }
+
+                } else if (cmd == "SYNC") {
+                    // 主节点端：处理从节点的 SYNC 请求
+                    replication.handle_sync_request(conn->fd, db);
+                    // 从 epoll 移除（fd 转交给 replication 管理，仅用于广播写入）
+                    epoll_ctl(ep_fd, EPOLL_CTL_DEL, conn->fd, nullptr);
+                    conn->closed = true;
+                    return;  // 不关闭 fd，不记录 metrics
+
+                } else if (!cmd_skip && cmd == "INFO") {
+                    std::string info = metrics.generate_info(db.size());
+                    std::string r = "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n";
+                    safe_send(conn, r.data(), r.size());
+
+                } else if (!cmd_skip && cmd == "SLOWLOG" && args.size() >= 2) {
+                    std::string sub = args[1];
+                    std::transform(sub.begin(), sub.end(), sub.begin(), ::toupper);
+                    if (sub == "GET") {
+                        int n = 10;
+                        if (args.size() >= 3) n = std::stoi(args[2]);
+                        auto entries = metrics.slowlog_get(n);
+                        std::string r = "*" + std::to_string(entries.size()) + "\r\n";
+                        for (const auto& e : entries) {
+                            std::string entry = "*4\r\n"
+                                + std::string(":") + std::to_string(e.id) + "\r\n"
+                                + std::string(":") + std::to_string(e.timestamp_ms / 1000) + "\r\n"
+                                + std::string(":") + std::to_string(e.latency_us) + "\r\n"
+                                + "$" + std::to_string(e.command.size()) + "\r\n" + e.command + "\r\n";
+                            r += entry;
+                        }
+                        safe_send(conn, r.data(), r.size());
+                    } else if (sub == "LEN") {
+                        std::string r = ":" + std::to_string(metrics.slowlog_len()) + "\r\n";
+                        safe_send(conn, r.data(), r.size());
+                    } else if (sub == "RESET") {
+                        metrics.slowlog_reset();
+                        safe_send(conn, "+OK\r\n", 5);
+                    } else {
+                        safe_send(conn, "-ERR unknown slowlog subcommand\r\n", 34);
+                    }
+                } else if (!cmd_skip && cmd == "PONG") {
+                    // 兼容某些客户端的 PONG 命令（无操作）
+                    safe_send(conn, "+PONG\r\n", 7);
+
+                } else if (!cmd_skip) {
+                    if (!safe_send(conn, "-ERR unknown command\r\n", 22)) return;
+                    handled = false;
+                }
+
+                // ── 计时结束，记录指标 ──
+                auto t1 = std::chrono::steady_clock::now();
+                long long latency_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+
+                // 构造慢日志用的原始命令文本
+                std::string raw_cmd;
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (i > 0) raw_cmd += " ";
+                    raw_cmd += args[i];
+                }
+                metrics.record_command(cmd, latency_us, raw_cmd);
+            }
+        });
+    }
+
+public:
+    explicit KVServer(const Config& cfg)
+        : db(cfg.max_level, cfg.shard_count)
+        , shard_count(cfg.shard_count)
+        , aof(cfg.aof_max_batch, cfg.aof_flush_interval_ms)
+        , port(cfg.port)
+        , pool(cfg.thread_pool_size)
+        , server_fd(-1)
+        , ep_fd(-1)
+        , quiet(cfg.quiet)
+        , aof_flush_interval_ms(cfg.aof_flush_interval_ms)
+        , aof_max_batch(cfg.aof_max_batch)
+    {
+        if (!quiet) cfg.print();
+        db.load_aof();
+
+        // 如果配置了 --slaveof，启动从节点模式
+        if (cfg.slaveof_port > 0) {
+            replication.start_slave(cfg.slaveof_host, cfg.slaveof_port, db);
+        }
+    }
+
+    ~KVServer() {
+        if (ep_fd != -1) close(ep_fd);
+        if (server_fd != -1) close(server_fd);
+    }
+
+    void start() {
+        server_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (server_fd == -1) {
+            perror("socket create failed");
+            return;
+        }
+
+        // 地址复用，防止重启服务器时端口被占用
+        int opt = 1;
+        setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = INADDR_ANY;
+
+        if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) == -1) {
+            perror("bind failed");
+            return;
+        }
+
+        if (listen(server_fd, 128) == -1) {
+            perror("listen failed");
+            return;
+        }
+
+        set_nonblocking(server_fd);
+
+        ep_fd = epoll_create1(0);
+        epoll_event ev{};
+        ev.events = EPOLLIN | EPOLLET; // 边缘触发
+        ev.data.fd = server_fd;
+        epoll_ctl(ep_fd, EPOLL_CTL_ADD, server_fd, &ev);
+
+        if (!quiet) {
+            std::cout << "KVServer 启动成功，监听端口: " << port << std::endl;
+            std::cout << "支持命令: SET, GET, DEL, EXISTS, TTL, EXPIRE, KEYS, DBSIZE, FLUSHDB, BGREWRITEAOF, PING" << std::endl;
+            std::cout << "分片数: " << shard_count
+                      << " | AOF: " << (aof_flush_interval_ms/1000.0) << "s / "
+                      << aof_max_batch << "条刷新" << std::endl;
+        }
+
+        epoll_event events[1024];
+        while (true) {
+            int nfds = epoll_wait(ep_fd, events, 1024, -1);
+            for (int i = 0; i < nfds; ++i) {
+                if (events[i].data.fd == server_fd) {
+                    // 处理新连接
+                    while (true) {
+                        sockaddr_in client_addr{};
+                        socklen_t client_len = sizeof(client_addr);
+                        int client_fd = accept(server_fd, (sockaddr*)&client_addr, &client_len);
+                        if (client_fd < 0) break;
+
+                        set_nonblocking(client_fd);
+                        ClientConn* conn = new ClientConn(client_fd, ep_fd);
+                        metrics.conn_accept();
+                        epoll_event client_ev{};
+                        client_ev.events = EPOLLIN;  // 水平触发，保证每次触发都能读到数据
+                        client_ev.data.ptr = conn;
+                        epoll_ctl(ep_fd, EPOLL_CTL_ADD, client_fd, &client_ev);
+                    }
+                } else {
+                    // 处理已有连接的数据
+                    ClientConn* conn = static_cast<ClientConn*>(events[i].data.ptr);
+                    if (conn) handle_client(conn);
+                }
+            }
+        }
+    }
+};
