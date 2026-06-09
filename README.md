@@ -198,6 +198,30 @@ Slave                           Master
 - 主节点写命令广播通过 `broadcast_write()` 推送到所有已注册从节点
 - 失效从节点自动移除，不影响其他从节点
 
+## Sentinel 自动故障转移
+
+Sentinel 作为独立进程运行，监控主节点并在故障时自动执行故障转移。
+
+```bash
+# 启动 Sentinel
+./memory_kv_sentinel --monitor mymaster 127.0.0.1 6379 1 \\
+    --known-slave 127.0.0.1:6380 \\
+    --known-slave 127.0.0.1:6381
+```
+
+**故障转移流程：**
+1. Sentinel 定期 PING 主节点
+2. 连续 N 秒无响应 → 判定 SDOWN
+3. 从已知从节点中选出最佳候选（offset 最大的在线节点）
+4. `SLAVEOF NO ONE` 提升为新的主节点
+5. 其余从节点重新配置到新主节点
+6. 继续监控新主节点
+
+**设计要点：**
+- 独立进程，不增加主/从节点负载
+- `--known-slave` 手动指定从节点地址（生产环境自动发现）
+- 故障转移后新主节点立即接管读写
+
 ## 核心设计决策
 
 ### 1. 为什么用 SkipList 而不是 Hash 表或 B+Tree？
@@ -258,6 +282,8 @@ MemoryKV/
 ├── kv_server.h          # epoll 服务端 + RESP 协议 + AOF 管理
 ├── replication.h        # 主从复制管理器
 ├── thread_pool.h        # 工作线程池
+├── sentinel.h           # Sentinel 自动故障转移
+├── sentinel_main.cpp    # Sentinel 进程入口
 ├── main.cpp             # 入口 (端口 6379, 128 分片)
 ├── main_1shard.cpp      # 对比入口 (单分片/全局锁)
 ├── benchmark.cpp        # epoll 并发压测工具
@@ -273,7 +299,8 @@ MemoryKV/
 - [x] **主从复制** — 全量快照同步 + 流式增量复制，从节点只读保护
 - [x] **SLAVEOF / ROLE 命令** — 动态切换主从角色
 - [x] **优雅关闭** — SIGTERM/SIGINT 信号处理 + SHUTDOWN 命令，连接排空、AOF 保存
-- [ ] **max-memory + LRU 淘汰** — 内存上限 + 键淘汰策略
+- [x] **Sentinel 故障转移** — 独立 Sentinel 进程，故障检测 + 自动选主 + 从节点重配置
+- [ ] **Redis Cluster 分片** — 16384 slots + CRC16 路由 + MOVED 重定向
 - [ ] **过期线程优雅退出** — `active_expire_check` 使用 `detach()`，进程退出时无清理
 - [ ] **RESP 二进制安全** — 键/值含 `\r\n` 或 `\0` 时协议解析可能异常
 - [x] **更多 Redis 命令** — EXISTS, TTL, EXPIRE, KEYS, FLUSHDB, DBSIZE
