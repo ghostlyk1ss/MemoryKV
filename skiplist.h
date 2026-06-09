@@ -11,6 +11,7 @@
 #include <queue>
 #include <thread>
 #include "common.h"
+#include <climits>
 
 struct ReviveNode {
     long longexpire_time;
@@ -33,7 +34,7 @@ public:
     std::vector<Node<K, V>*> forward;
 
     Node(K k, V v, int level, long long expire = 0) 
-        : key(k), value(v), node_level(level), expire_at(expire) {
+        : key(k), value(v), node_level(level), expire_at(expire), access_time(current_time_ms()) {
         this->forward.resize(level + 1, nullptr);
     }
 
@@ -42,6 +43,11 @@ public:
         if (expire_at == 0) return false;
         return current_time_ms() > expire_at;
     }
+
+    // LRU 淘汰用：记录最近一次访问时间
+    long long access_time;
+
+    void touch() { access_time = current_time_ms(); }
 };
 
 template <typename K, typename V>
@@ -181,6 +187,7 @@ public:
         current = current->forward[0];
         if (current != nullptr && current->key == key) {
             if (current->is_expired()) return false; // 惰性删除判断
+            current->touch();  // 更新 LRU 访问时间
             out_value = current->value;
             return true;
         }
@@ -380,6 +387,38 @@ public:
             _m_heap = std::priority_queue<ReviveNode, std::vector<ReviveNode>,
                                           std::greater<ReviveNode>>();
         }
+    }
+
+    // ── LRU 淘汰：找出本分片中最久未访问的 key ──
+    // 返回 {key, access_time}，如无数据返回 {"", LLONG_MAX}
+    struct LruCandidate { K key; long long access_time; };
+    LruCandidate find_lru_candidate() {
+        std::shared_lock<std::shared_mutex> s_lock(mtx);
+        LruCandidate best = { K{}, LLONG_MAX };
+        Node<K, V>* node = header->forward[0];
+        while (node != nullptr) {
+            if (!node->is_expired() && node->access_time < best.access_time) {
+                best.key = node->key;
+                best.access_time = node->access_time;
+            }
+            node = node->forward[0];
+        }
+        return best;
+    }
+
+    // ── 估算 key+value 占用的近似内存 ──
+    static constexpr size_t PER_KEY_OVERHEAD = 128;  // Node + forward指针 + 堆开销
+    size_t estimate_memory() {
+        size_t total = 0;
+        std::shared_lock<std::shared_mutex> s_lock(mtx);
+        Node<K, V>* node = header->forward[0];
+        while (node != nullptr) {
+            if (!node->is_expired()) {
+                total += node->key.size() + node->value.size() + PER_KEY_OVERHEAD;
+            }
+            node = node->forward[0];
+        }
+        return total;
     }
 
     void load_aof() {

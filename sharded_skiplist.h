@@ -3,6 +3,9 @@
 #include <vector>
 #include <memory>
 #include <sstream>
+#include <atomic>
+#include <algorithm>
+#include <climits>
 
 // ============================================================
 // ShardedSkipList — 基于 Hash 的分段锁跳表
@@ -14,31 +17,109 @@
 // 高并发写入场景下，锁竞争从 O(N_threads) 降到 O(N_threads / N_shards)，
 // 理论 QPS 提升 5-10 倍（N_shards=128 时）。
 // ============================================================
+
+enum class EvictionPolicy {
+    NOEVICTION,     // 内存满时拒绝写入
+    ALLKEYS_LRU,    // 淘汰最近最少使用的键（所有键）
+    ALLKEYS_RANDOM  // 随机淘汰（所有键）
+};
+
 class ShardedSkipList {
 public:
     static constexpr int DEFAULT_SHARDS = 128;
+    static constexpr size_t PER_KEY_OVERHEAD = 128;  // 每键固定开销估算
 
 private:
     const int num_shards;
     std::vector<std::unique_ptr<SkipList<std::string, std::string>>> shards;
+
+    // ── 内存管理 ──
+    size_t max_memory_ = 0;              // 0 = 不限制
+    std::atomic<size_t> used_memory_{0}; // 近似占用（key+value+开销）
+    EvictionPolicy eviction_policy_ = EvictionPolicy::NOEVICTION;
 
     // 计算 key 所属的分片索引
     inline int _shard(const std::string& key) const {
         return std::hash<std::string>{}(key) % num_shards;
     }
 
+    // 估算一个键值对的内存开销
+    static size_t estimate_entry(const std::string& key, const std::string& value) {
+        return key.size() + value.size() + PER_KEY_OVERHEAD;
+    }
+
+    // ── LRU 淘汰：遍历所有分片，淘汰最久未访问的键 ──
+    // 返回淘汰的条目数（0 = 无键可淘汰或内存已达标）
+    int evict_lru(size_t target_bytes) {
+        int evicted = 0;
+        while (used_memory_.load() > target_bytes && target_bytes > 0) {
+            // 从所有分片中找到全局最久未访问的 key
+            std::string oldest_key;
+            long long oldest_time = LLONG_MAX;
+            int oldest_shard = -1;
+
+            for (int i = 0; i < num_shards; ++i) {
+                auto cand = shards[i]->find_lru_candidate();
+                if (cand.access_time < oldest_time) {
+                    oldest_key = cand.key;
+                    oldest_time = cand.access_time;
+                    oldest_shard = i;
+                }
+            }
+
+            if (oldest_shard < 0 || oldest_key.empty()) break;  // 没有可淘汰的键
+
+            // 读取值以计算释放的内存
+            std::string old_val;
+            if (shards[oldest_shard]->get_value(oldest_key, old_val)) {
+                size_t freed = estimate_entry(oldest_key, old_val);
+                shards[oldest_shard]->delete_element(oldest_key);
+                used_memory_.fetch_sub(freed);
+                evicted++;
+            } else {
+                break;  // 键已被删除（并发），退出循环
+            }
+        }
+        return evicted;
+    }
+
 public:
-    ShardedSkipList(int max_level, int n_shards = DEFAULT_SHARDS)
-        : num_shards(n_shards) {
+    ShardedSkipList(int max_level, int n_shards = DEFAULT_SHARDS,
+                    size_t max_memory = 0,
+                    EvictionPolicy policy = EvictionPolicy::NOEVICTION)
+        : num_shards(n_shards), max_memory_(max_memory), eviction_policy_(policy) {
         for (int i = 0; i < n_shards; ++i) {
             shards.push_back(std::make_unique<SkipList<std::string, std::string>>(max_level));
         }
     }
 
+    // ── 内存配置 ──
+    void set_max_memory(size_t bytes) { max_memory_ = bytes; }
+    void set_eviction_policy(EvictionPolicy p) { eviction_policy_ = p; }
+    size_t used_memory() const { return used_memory_.load(); }
+    size_t max_memory() const { return max_memory_; }
+    EvictionPolicy eviction_policy() const { return eviction_policy_; }
+
     // ── 核心读写操作 ────────────────────────────────────────
 
     int insert_element(const std::string& key, const std::string& value, long long expire_ms = 0) {
-        return shards[_shard(key)]->insert_element(key, value, expire_ms);
+        // 内存检查：如果即将超过上限
+        if (max_memory_ > 0 && eviction_policy_ != EvictionPolicy::NOEVICTION) {
+            size_t estimate = estimate_entry(key, value);
+            size_t current = used_memory_.load();
+            if (current + estimate > max_memory_) {
+                // 尝试淘汰直到有足够空间
+                size_t target = (max_memory_ > estimate) ? (max_memory_ - estimate) : 0;
+                evict_lru(target);
+            }
+        }
+
+        // 执行插入
+        int result = shards[_shard(key)]->insert_element(key, value, expire_ms);
+        if (result == 0) {  // 0 = 新 key, 1 = 覆盖已有 key
+            used_memory_.fetch_add(estimate_entry(key, value));
+        }
+        return result;
     }
 
     bool search_element(const std::string& key) {
@@ -50,7 +131,16 @@ public:
     }
 
     bool delete_element(const std::string& key) {
-        return shards[_shard(key)]->delete_element(key);
+        std::string old_val;
+        // 先读值（获取大小用于内存统计）
+        if (!shards[_shard(key)]->get_value(key, old_val)) {
+            return false;
+        }
+        if (shards[_shard(key)]->delete_element(key)) {
+            used_memory_.fetch_sub(estimate_entry(key, old_val));
+            return true;
+        }
+        return false;
     }
 
     // ── TTL / 管理操作 ───────────────────────────────────────
@@ -76,6 +166,7 @@ public:
         for (auto& shard : shards) {
             shard->clear_all();
         }
+        used_memory_.store(0);
     }
 
     // ── 批量/管理操作 ────────────────────────────────────────
@@ -94,7 +185,6 @@ public:
     }
 
     // ── 持久化：AOF 加载 ─────────────────────────────────────
-    // 统一读文件，按 hash 路由到对应分片（避免每个分片独立读文件导致数据错乱）
 
     void load_aof() {
         std::ifstream aof_file("appendonly.aof");
@@ -143,6 +233,15 @@ public:
     }
 
     int shard_count() const { return num_shards; }
+
+    // ── 精确内存估算（遍历所有分片，仅用于 INFO 命令）──
+    size_t estimate_total_memory() {
+        size_t total = 0;
+        for (const auto& shard : shards) {
+            total += shard->estimate_memory();
+        }
+        return total;
+    }
 
 private:
     // 只用于 display_list 的辅助统计

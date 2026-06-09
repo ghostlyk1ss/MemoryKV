@@ -548,6 +548,27 @@ private:
 
                 } else if (!cmd_skip && cmd == "INFO") {
                     std::string info = metrics.generate_info(db.size());
+                    // 追加内存信息
+                    {
+                        std::ostringstream mem;
+                        mem << "\r\n# Memory\r\n";
+                        mem << "used_memory:" << db.used_memory() << "\r\n";
+                        mem << "used_memory_human:";
+                        size_t um = db.used_memory();
+                        if (um >= 1073741824) mem << (um / 1073741824) << "G\r\n";
+                        else if (um >= 1048576) mem << (um / 1048576) << "M\r\n";
+                        else if (um >= 1024) mem << (um / 1024) << "K\r\n";
+                        else mem << um << "B\r\n";
+                        mem << "max_memory:" << db.max_memory() << "\r\n";
+                        mem << "max_memory_human:";
+                        size_t mm = db.max_memory();
+                        if (mm == 0) mem << "unlimited\r\n";
+                        else if (mm >= 1073741824) mem << (mm / 1073741824) << "G\r\n";
+                        else if (mm >= 1048576) mem << (mm / 1048576) << "M\r\n";
+                        else mem << mm << "B\r\n";
+                        mem << "mem_ratio:" << (mm > 0 ? (um * 100 / mm) : 0) << "%\r\n";
+                        info += mem.str();
+                    }
                     std::string r = "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n";
                     safe_send(conn, r.data(), r.size());
 
@@ -603,7 +624,10 @@ private:
 
 public:
     explicit KVServer(const Config& cfg)
-        : db(cfg.max_level, cfg.shard_count)
+        : db(cfg.max_level, cfg.shard_count, cfg.max_memory,
+             cfg.eviction_policy == "allkeys-lru" ? EvictionPolicy::ALLKEYS_LRU :
+             cfg.eviction_policy == "allkeys-random" ? EvictionPolicy::ALLKEYS_RANDOM :
+             EvictionPolicy::NOEVICTION)
         , shard_count(cfg.shard_count)
         , aof(cfg.aof_max_batch, cfg.aof_flush_interval_ms)
         , port(cfg.port)

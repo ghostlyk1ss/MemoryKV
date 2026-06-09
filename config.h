@@ -19,6 +19,8 @@
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
+#include <algorithm>
+#include <cctype>
 
 struct Config {
     // ── 网络 ──
@@ -41,6 +43,10 @@ struct Config {
     // ── 复制 ──
     std::string slaveof_host;
     int slaveof_port   = 0;      // 0 = 不作为从节点
+
+    // ── 内存管理 ──
+    long long max_memory = 0;            // 0 = 不限制（单位：字节）
+    std::string eviction_policy = "noeviction";  // noeviction | allkeys-lru | allkeys-random
 
     // ════════════════════════════════════════════════════════
     //  命令行解析
@@ -69,6 +75,10 @@ struct Config {
                     slaveof_host = spec.substr(0, colon);
                     slaveof_port = std::stoi(spec.substr(colon + 1));
                 }
+            } else if (arg == "--max-memory" && i + 1 < argc) {
+                max_memory = parse_memory_size(argv[++i]);
+            } else if (arg == "--eviction-policy" && i + 1 < argc) {
+                eviction_policy = argv[++i];
             } else if (arg == "--help" || arg == "-h") {
                 print_help();
                 std::exit(0);
@@ -127,6 +137,8 @@ struct Config {
         if (slaveof_port > 0) {
             std::cout << "  slaveof:               " << slaveof_host << ":" << slaveof_port << "\n";
         }
+        std::cout << "  max_memory:            " << max_memory << " (0=unlimited)\n";
+        std::cout << "  eviction_policy:       " << eviction_policy << "\n";
         std::cout << "══════════════════════════════════════\n";
     }
 
@@ -160,6 +172,8 @@ private:
         else if (key == "aof_flush_interval_ms") aof_flush_interval_ms = std::stoi(val);
         else if (key == "aof_max_batch") aof_max_batch = std::stoi(val);
         else if (key == "quiet")        quiet = (val == "true" || val == "1");
+        else if (key == "max_memory")   max_memory = parse_memory_size(val);
+        else if (key == "eviction_policy") eviction_policy = val;
         else if (key == "slaveof") {
             size_t colon = val.find(':');
             if (colon != std::string::npos) {
@@ -167,5 +181,28 @@ private:
                 slaveof_port = std::stoi(val.substr(colon + 1));
             }
         }
+    }
+
+    // 解析内存大小："100mb" → 104857600, "1gb" → 1073741824, "1048576" → 1048576
+    static long long parse_memory_size(const std::string& s) {
+        if (s.empty()) return 0;
+        std::string num = s;
+        long long mult = 1;
+        // 转为小写比较
+        std::string lower = s;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        if (lower.size() >= 2) {
+            std::string suffix = lower.substr(lower.size() - 2);
+            if (suffix == "kb") { mult = 1024LL; num = s.substr(0, s.size() - 2); }
+            else if (suffix == "mb") { mult = 1024LL * 1024; num = s.substr(0, s.size() - 2); }
+            else if (suffix == "gb") { mult = 1024LL * 1024 * 1024; num = s.substr(0, s.size() - 2); }
+            else {
+                suffix = lower.substr(lower.size() - 1);
+                if (suffix == "k") { mult = 1024LL; num = s.substr(0, s.size() - 1); }
+                else if (suffix == "m") { mult = 1024LL * 1024; num = s.substr(0, s.size() - 1); }
+                else if (suffix == "g") { mult = 1024LL * 1024 * 1024; num = s.substr(0, s.size() - 1); }
+            }
+        }
+        return std::stoll(num) * mult;
     }
 };
