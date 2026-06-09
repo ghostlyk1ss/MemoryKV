@@ -476,6 +476,69 @@ private:
                         if (!safe_send(conn, ":0\r\n", 4)) return;
                     }
 
+                // ── 字符串数值操作 ──
+                } else if (!cmd_skip && (cmd == "INCR" || cmd == "INCRBY" || 
+                                          cmd == "DECR" || cmd == "DECRBY") && args.size() >= 2) {
+                    long long delta = 1;
+                    if (cmd == "INCRBY" && args.size() >= 3) delta = std::stoll(args[2]);
+                    else if (cmd == "DECR") delta = -1;
+                    else if (cmd == "DECRBY" && args.size() >= 3) delta = -std::stoll(args[2]);
+                    
+                    std::string old_val, new_val;
+                    long long num = 0;
+                    if (db.get_value(args[1], old_val)) {
+                        try { num = std::stoll(old_val); }
+                        catch (...) {
+                            if (!safe_send(conn, "-ERR value is not an integer\r\n", 30)) return;
+                            continue;
+                        }
+                    }
+                    num += delta;
+                    new_val = std::to_string(num);
+                    db.insert_element(args[1], new_val, 0);
+                    std::string aof_line = "SET " + args[1] + " " + new_val;
+                    aof.append(aof_line);
+                    replication.broadcast_write(aof_line + "\n");
+                    std::string r = ":" + std::to_string(num) + "\r\n";
+                    if (!safe_send(conn, r.data(), r.size())) return;
+
+                // ── 批量操作 ──
+                } else if (!cmd_skip && cmd == "MSET" && args.size() >= 3 && args.size() % 2 == 1) {
+                    for (size_t i = 1; i < args.size(); i += 2) {
+                        db.insert_element(args[i], args[i + 1], 0);
+                        std::string aof_line = "SET " + args[i] + " " + args[i + 1];
+                        aof.append(aof_line);
+                        replication.broadcast_write(aof_line + "\n");
+                    }
+                    if (!safe_send(conn, "+OK\r\n", 5)) return;
+
+                } else if (!cmd_skip && cmd == "MGET" && args.size() >= 2) {
+                    std::string resp = "*" + std::to_string(args.size() - 1) + "\r\n";
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        std::string val;
+                        if (db.get_value(args[i], val)) {
+                            resp += "$" + std::to_string(val.size()) + "\r\n" + val + "\r\n";
+                        } else {
+                            resp += "$-1\r\n";
+                        }
+                    }
+                    if (!safe_send(conn, resp.data(), resp.size())) return;
+
+                // ── 字符串追加 ──
+                } else if (!cmd_skip && cmd == "APPEND" && args.size() >= 3) {
+                    std::string old_val;
+                    if (db.get_value(args[1], old_val)) {
+                        old_val += args[2];
+                    } else {
+                        old_val = args[2];
+                    }
+                    db.insert_element(args[1], old_val, 0);
+                    std::string aof_line = "SET " + args[1] + " " + old_val;
+                    aof.append(aof_line);
+                    replication.broadcast_write(aof_line + "\n");
+                    std::string r = ":" + std::to_string(old_val.size()) + "\r\n";
+                    if (!safe_send(conn, r.data(), r.size())) return;
+
                 } else if (!cmd_skip && cmd == "KEYS" && args.size() >= 2) {
                     auto all_keys = db.keys();
                     // 简单模式匹配：仅支持 * (返回所有 key)
@@ -689,6 +752,7 @@ public:
         if (!quiet) {
             std::cout << "KVServer 启动成功，监听端口: " << port << std::endl;
             std::cout << "支持命令: SET, GET, DEL, EXISTS, TTL, EXPIRE, KEYS, DBSIZE, FLUSHDB, BGREWRITEAOF, PING, SHUTDOWN" << std::endl;
+            std::cout << "          INCR, DECR, INCRBY, DECRBY, MSET, MGET, APPEND" << std::endl;
             std::cout << "分片数: " << shard_count
                       << " | AOF: " << (aof_flush_interval_ms/1000.0) << "s / "
                       << aof_max_batch << "条刷新" << std::endl;

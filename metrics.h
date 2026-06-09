@@ -51,6 +51,11 @@ private:
     std::atomic<long long> cmd_flushdb{0};
     std::atomic<long long> cmd_dbsize{0};
     std::atomic<long long> cmd_ping{0};
+    std::atomic<long long> cmd_incr{0};
+    std::atomic<long long> cmd_decr{0};
+    std::atomic<long long> cmd_mset{0};
+    std::atomic<long long> cmd_mget{0};
+    std::atomic<long long> cmd_append{0};
 
     // ── QPS 滑动窗口 ──
     // 每 1 秒一个桶，共 qps_window_seconds 个桶
@@ -131,6 +136,11 @@ public:
         else if (cmd == "FLUSHDB")  cmd_flushdb++;
         else if (cmd == "DBSIZE")   cmd_dbsize++;
         else if (cmd == "PING")     cmd_ping++;
+        else if (cmd == "INCR" || cmd == "INCRBY") cmd_incr++;
+        else if (cmd == "DECR" || cmd == "DECRBY") cmd_decr++;
+        else if (cmd == "MSET")     cmd_mset++;
+        else if (cmd == "MGET")     cmd_mget++;
+        else if (cmd == "APPEND")   cmd_append++;
 
         // 慢日志
         if (latency_us >= slowlog_threshold_us && !raw_cmd.empty()) {
@@ -216,6 +226,11 @@ public:
         if (cmd == "FLUSHDB")  return cmd_flushdb;
         if (cmd == "DBSIZE")   return cmd_dbsize;
         if (cmd == "PING")     return cmd_ping;
+        if (cmd == "INCR" || cmd == "INCRBY") return cmd_incr;
+        if (cmd == "DECR" || cmd == "DECRBY") return cmd_decr;
+        if (cmd == "MSET")     return cmd_mset;
+        if (cmd == "MGET")     return cmd_mget;
+        if (cmd == "APPEND")   return cmd_append;
         return 0;
     }
 
@@ -251,6 +266,11 @@ public:
         ss << "cmd_flushdb:" << cmd_flushdb << "\r\n";
         ss << "cmd_dbsize:" << cmd_dbsize << "\r\n";
         ss << "cmd_ping:" << cmd_ping << "\r\n";
+        ss << "cmd_incr:" << cmd_incr << "\r\n";
+        ss << "cmd_decr:" << cmd_decr << "\r\n";
+        ss << "cmd_mset:" << cmd_mset << "\r\n";
+        ss << "cmd_mget:" << cmd_mget << "\r\n";
+        ss << "cmd_append:" << cmd_append << "\r\n";
 
         ss << "# Keyspace\r\n";
         ss << "db0:keys=" << db_keys << "\r\n";

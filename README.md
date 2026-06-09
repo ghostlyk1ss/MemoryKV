@@ -73,6 +73,13 @@ redis-cli -p 6379 GET name
 | `FLUSHDB` | 清空所有数据 |
 | `BGREWRITEAOF` | 触发 AOF 重写（压缩日志） |
 | `SHUTDOWN [SAVE]` | 优雅关闭服务器（SAVE=强制保存） |
+| `INCR key` | 整数值 +1（不存在则从 0 开始） |
+| `DECR key` | 整数值 -1 |
+| `INCRBY key N` | 整数值 +N |
+| `DECRBY key N` | 整数值 -N |
+| `MSET k1 v1 [k2 v2 ...]` | 批量设置键值 |
+| `MGET k1 [k2 ...]` | 批量获取值 |
+| `APPEND key value` | 字符串追加（不存在则创建） |
 | `PING` | 心跳检测 |
 | `INFO` | 服务器状态（QPS/命令计数/慢日志/Keyspace） |
 | `SLOWLOG GET [n]` | 查询最近的慢查询 |
