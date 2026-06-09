@@ -72,6 +72,7 @@ redis-cli -p 6379 GET name
 | `DBSIZE` | 当前键总数 |
 | `FLUSHDB` | 清空所有数据 |
 | `BGREWRITEAOF` | 触发 AOF 重写（压缩日志） |
+| `SHUTDOWN [SAVE]` | 优雅关闭服务器（SAVE=强制保存） |
 | `PING` | 心跳检测 |
 | `INFO` | 服务器状态（QPS/命令计数/慢日志/Keyspace） |
 | `SLOWLOG GET [n]` | 查询最近的慢查询 |
@@ -264,7 +265,8 @@ MemoryKV/
 - [x] **监控指标** — INFO 命令（QPS/命令计数/慢日志/Keyspace） + SLOWLOG
 - [x] **主从复制** — 全量快照同步 + 流式增量复制，从节点只读保护
 - [x] **SLAVEOF / ROLE 命令** — 动态切换主从角色
-- [ ] **写缓冲重试** — `safe_send()` 简单重试一次，未实现完整的输出缓冲队列
+- [x] **优雅关闭** — SIGTERM/SIGINT 信号处理 + SHUTDOWN 命令，连接排空、AOF 保存
+- [ ] **max-memory + LRU 淘汰** — 内存上限 + 键淘汰策略
 - [ ] **过期线程优雅退出** — `active_expire_check` 使用 `detach()`，进程退出时无清理
 - [ ] **RESP 二进制安全** — 键/值含 `\r\n` 或 `\0` 时协议解析可能异常
 - [x] **更多 Redis 命令** — EXISTS, TTL, EXPIRE, KEYS, FLUSHDB, DBSIZE
