@@ -2,9 +2,10 @@
 
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue)](https://en.cppreference.com/w/cpp/17)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-17%2F17%20passed-brightgreen)](.)
+[![Tests](https://img.shields.io/badge/tests-22%2F22%20passed-brightgreen)](.)
 
-用 ~1000 行 C++17 实现的 Redis 协议兼容内存 KV 存储。支持 TTL、分段锁并发、epoll 网络模型、AOF 持久化。
+MemoryKV 是一个用 C++17 实现的高性能内存 KV 存储引擎，兼容 Redis RESP 协议。
+支持分段锁 SkipList、epoll 并发网络、AOF 持久化、主从复制、Redis Cluster 分片、Pub/Sub、Sentinel 故障转移、MULTI/EXEC 事务。
 
 ## 架构概览
 
@@ -51,7 +52,7 @@ redis-cli -p 6379 SET name MemoryKV
 redis-cli -p 6379 GET name
 # → "MemoryKV"
 
-# 运行测试
+# 运行测试 (22/22 通过)
 ./test_kv
 
 # 压测 (16 连接, 每连接 5000 次 SET)
@@ -90,6 +91,9 @@ redis-cli -p 6379 GET name
 | `SLOWLOG GET [n]` | 查询最近的慢查询 |
 | `SLOWLOG LEN` | 慢查询条数 |
 | `SLOWLOG RESET` | 清空慢日志 |
+| `MULTI` | 开启事务（命令入队） |
+| `EXEC` | 执行事务队列中的所有命令（原子性，排序锁多分片） |
+| `DISCARD` | 放弃事务，清空命令队列 |
 
 ## 配置系统
 
@@ -259,20 +263,22 @@ Sentinel 作为独立进程运行，监控主节点并在故障时自动执行�
 
 ## 性能数据
 
-> 测试环境：WSL2 Ubuntu, Intel CPU, 6GB RAM
+> 测试环境：WSL2 Ubuntu, Intel CPU, 128 分片, 8 线程
 
 ```
-═══════════════════════════════════════
-           MemoryKV 压测汇总
-═══════════════════════════════════════
-  场景      连接    操作数     耗时     QPS      错误
-  ─────────────────────────────────────
-  SET      16     80,000    156ms   512,820     0
-  GET      16    160,000    238ms   672,268     0
-  SET      64    320,000    784ms   408,163     0
-  ─────────────────────────────────────
-  累计             560,000             0
-═══════════════════════════════════════
+═══════════════════════════════════════════
+          MemoryKV 压测汇总
+═══════════════════════════════════════════
+ 场景     连接   操作数      耗时     QPS         错误
+ ─────────────────────────────────────────
+ SET     16     160,000    159ms   1,006,289     0
+ GET     16     160,000    154ms   1,038,961     0
+ SET     32     640,000    789ms     811,153     0
+ GET     32     640,000    517ms   1,237,911     0
+ SET     64     640,000    804ms     796,019     0
+ ─────────────────────────────────────────
+ 峰值 SET: ~100 万 QPS   GET: ~124 万 QPS
+═══════════════════════════════════════════
 ```
 
 ## 项目结构
@@ -293,7 +299,7 @@ MemoryKV/
 ├── main.cpp             # 入口 (端口 6379, 128 分片)
 ├── main_1shard.cpp      # 对比入口 (单分片/全局锁)
 ├── benchmark.cpp        # epoll 并发压测工具
-├── test_kv.cpp          # 单元测试 (17 个用例, 零外部依赖)
+├── test_kv.cpp          # 单元测试 (22 个用例, 零外部依赖)
 ├── server.cpp           # 最初的 TCP 实验 (已被 kv_server 取代)
 └── CMakeLists.txt       # CMake 构建配置
 ```
@@ -306,11 +312,30 @@ MemoryKV/
 - [x] **SLAVEOF / ROLE 命令** — 动态切换主从角色
 - [x] **优雅关闭** — SIGTERM/SIGINT 信号处理 + SHUTDOWN 命令，连接排空、AOF 保存
 - [x] **Sentinel 故障转移** — 独立 Sentinel 进程，故障检测 + 自动选主 + 从节点重配置
-- [ ] **Redis Cluster 分片** — 16384 slots + CRC16 路由 + MOVED 重定向
+- [x] **Redis Cluster 分片** — 16384 slots + CRC16 路由 + MOVED 重定向
+- [x] **MULTI/EXEC 事务** — 分片排序锁 + 原子批量执行 + AOF 批写
+- [x] **更多 Redis 命令** — EXISTS, TTL, EXPIRE, KEYS, FLUSHDB, DBSIZE, INCR/DECR, MSET/MGET, APPEND
+- [ ] **WATCH/UNWATCH** — 乐观锁 CAS 机制，事务前检测 key 版本变化
 - [ ] **过期线程优雅退出** — `active_expire_check` 使用 `detach()`，进程退出时无清理
-- [ ] **RESP 二进制安全** — 键/值含 `\r\n` 或 `\0` 时协议解析可能异常
-- [x] **更多 Redis 命令** — EXISTS, TTL, EXPIRE, KEYS, FLUSHDB, DBSIZE
+- [ ] **RESP 二进制安全** — 键/值含 `\\r\\n` 或 `\\0` 时协议解析可能异常
 - [ ] **KEYS 通配符匹配** — 当前仅支持 `*`，需补 `?` 和 `[abc]`
+
+## 事务设计
+
+MULTI/EXEC 实现采用**排序多分片锁**策略，保证命令批量执行的原子性：
+
+```
+1. MULTI → 标记事务状态
+2. 后续命令入队（返回 +QUEUED），不执行
+3. EXEC →
+   a) 扫描队列收集所有涉及的 key 的分片索引
+   b) 按分片索引排序后逐一加锁（避免死锁）
+   c) 批量执行所有命令（内部调用无锁 _impl 方法）
+   d) 逆序解锁，批量写 AOF 和广播复制
+   e) 返回数组响应
+```
+
+支持事务内命令：SET/GET/DEL/EXPIRE/TTL/INCR/INCRBY/DECR/DECRBY/APPEND/MSET/MGET/EXISTS
 
 ## License
 

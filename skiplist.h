@@ -54,7 +54,7 @@ public:
 
 template <typename K, typename V>
 class SkipList {
-private:
+public:   // mtx 和 _impl 方法需要被 ShardedSkipList 的事务 API 访问
     int max_level;
     int current_level;
     Node<K, V>* header;
@@ -117,15 +117,8 @@ public:
         return k;
     }
 
-    // 增加 expire_ms 参数，默认 0 为永不过期
-    int insert_element(K key, V value, long long expire_ms = 0) {
-        long long expire_at = 0;
-        if (expire_ms > 0) {
-        expire_at = current_time_ms() + expire_ms;
-        std::lock_guard<std::mutex> h_lock(_heap_mtx);
-        _m_heap.push({expire_at, key});
-    }
-        std::unique_lock<std::shared_mutex> u_lock(mtx);
+    // ── 无锁内部实现（调用者负责持有 mtx 写锁）──
+    int _insert_impl(K key, V value, long long expire_at = 0) {
         Node<K, V>* current = header;
         std::vector<Node<K, V>*> update(max_level + 1, nullptr);
 
@@ -161,6 +154,18 @@ public:
         return 0;
     }
 
+    // 增加 expire_ms 参数，默认 0 为永不过期
+    int insert_element(K key, V value, long long expire_ms = 0) {
+        long long expire_at = 0;
+        if (expire_ms > 0) {
+            expire_at = current_time_ms() + expire_ms;
+            std::lock_guard<std::mutex> h_lock(_heap_mtx);
+            _m_heap.push({expire_at, key});
+        }
+        std::unique_lock<std::shared_mutex> u_lock(mtx);
+        return _insert_impl(key, value, expire_at);
+    }
+
     bool search_element(K key) {
         std::shared_lock<std::shared_mutex> s_lock(mtx);
         Node<K, V>* current = header;
@@ -187,8 +192,8 @@ public:
         return false;
     }
 
-    bool get_value(K key, V& out_value) {
-        std::shared_lock<std::shared_mutex> s_lock(mtx);
+    // ── 无锁内部实现（调用者负责持有 mtx 读锁）──
+    bool _get_impl(K key, V& out_value) {
         Node<K, V>* current = header;
         for (int i = current_level; i >= 0; i--) {
             while (current->forward[i] != nullptr && current->forward[i]->key < key) {
@@ -203,6 +208,11 @@ public:
             return true;
         }
         return false;
+    }
+
+    bool get_value(K key, V& out_value) {
+        std::shared_lock<std::shared_mutex> s_lock(mtx);
+        return _get_impl(key, out_value);
     }
 
     // 后台清理或手动调用，清除所有过期节点
@@ -273,8 +283,8 @@ public:
         in_file.close();
     }
 
-    bool delete_element(K key) {
-        std::unique_lock<std::shared_mutex> u_lock(mtx);
+    // ── 无锁内部实现（调用者负责持有 mtx 写锁）──
+    bool _delete_impl(K key) {
         Node<K, V> *current = header;
         std::vector<Node<K, V>*> update(max_level + 1, nullptr);
         for (int i = current_level; i >= 0; i--) {
@@ -303,6 +313,11 @@ public:
         return false;
     }
 
+    bool delete_element(K key) {
+        std::unique_lock<std::shared_mutex> u_lock(mtx);
+        return _delete_impl(key);
+    }
+
     // 遍历所有有效节点（未过期），回调 fn(key, value, ttl_sec)
     template<typename Func>
     void foreach_valid(Func fn) {
@@ -327,8 +342,8 @@ public:
     //  -1: key 存在且永不过期
     //  -2: key 不存在或已过期
     // >=0: 剩余秒数
-    int get_ttl(K key) {
-        std::shared_lock<std::shared_mutex> s_lock(mtx);
+    // ── 无锁内部实现（调用者负责持有 mtx 读锁）──
+    int _get_ttl_impl(K key) {
         Node<K, V>* current = header;
         for (int i = current_level; i >= 0; i--) {
             while (current->forward[i] && current->forward[i]->key < key)
@@ -343,10 +358,16 @@ public:
         return remaining > 0 ? (int)remaining : 0;
     }
 
+    int get_ttl(K key) {
+        std::shared_lock<std::shared_mutex> s_lock(mtx);
+        return _get_ttl_impl(key);
+    }
+
     // ── set_expire：为已有 key 设 TTL ──
     //  返回 true=成功, false=key 不存在
-    bool set_expire(K key, long long seconds) {
-        std::unique_lock<std::shared_mutex> u_lock(mtx);
+    // ── 无锁内部实现（调用者负责持有 mtx 写锁）──
+    //  注意：heap_push 参数由调用者处理（用于事务中批量管理）
+    bool _set_expire_impl(K key, long long new_expire) {
         Node<K, V>* current = header;
         for (int i = current_level; i >= 0; i--) {
             while (current->forward[i] && current->forward[i]->key < key)
@@ -356,10 +377,18 @@ public:
         if (current == nullptr || current->key != key) return false;
         if (current->is_expired()) return false;
 
-        long long new_expire = (seconds > 0) ? (current_time_ms() + seconds * 1000) : 0;
         current->expire_at = new_expire;
+        return true;
+    }
 
-        if (new_expire > 0) {
+    bool set_expire(K key, long long seconds) {
+        std::unique_lock<std::shared_mutex> u_lock(mtx);
+        // 先用 _impl 修改 expire_at
+        if (!_set_expire_impl(key, (seconds > 0) ? (current_time_ms() + seconds * 1000) : 0))
+            return false;
+        // 然后更新堆（在锁外也可以，但这里统一在锁内做）
+        if (seconds > 0) {
+            long long new_expire = current_time_ms() + seconds * 1000;
             std::lock_guard<std::mutex> h_lock(_heap_mtx);
             _m_heap.push({new_expire, key});
         }

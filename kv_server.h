@@ -16,6 +16,7 @@
 #include <atomic>
 #include <thread>
 #include <csignal>
+#include <set>
 #include "sharded_skiplist.h"
 #include "thread_pool.h"
 #include "config.h"
@@ -205,6 +206,10 @@ struct ClientConn {
     int ep_fd;              // 所属 epoll 实例（用于关闭时移除）
     bool closed = false;
     bool in_pubsub = false; // 是否在订阅模式
+
+    // ── 事务状态 ──
+    bool in_transaction = false;
+    std::vector<std::vector<std::string>> queued_commands;  // 队列中的命令参数
 
     ClientConn(int f, int efd) : fd(f), ep_fd(efd) {}
 };
@@ -465,6 +470,21 @@ private:
                     // 从节点只读
                     if (!safe_send(conn, "-READONLY You can't write against a read only replica\r\n", 54)) return;
                     cmd_skip = true;
+                }
+
+                // ── 事务队列：MULTI 模式下，所有非事务控制命令进入队列 ──
+                if (conn->in_transaction && cmd != "MULTI" && cmd != "EXEC" && cmd != "DISCARD") {
+                    conn->queued_commands.push_back(args);
+                    if (!safe_send(conn, "+QUEUED\r\n", 9)) return;
+                    auto t1_q = std::chrono::steady_clock::now();
+                    long long lat_q = std::chrono::duration_cast<std::chrono::microseconds>(t1_q - t0).count();
+                    std::string raw_q;
+                    for (size_t i = 0; i < args.size(); ++i) {
+                        if (i > 0) raw_q += " ";
+                        raw_q += args[i];
+                    }
+                    metrics.record_command(cmd, lat_q, raw_q);
+                    continue;
                 }
 
                 if (!cmd_skip && cmd == "SET" && args.size() >= 3) {
@@ -902,6 +922,209 @@ private:
                     } else {
                         safe_send(conn, "-ERR unknown slowlog subcommand\r\n", 34);
                     }
+                // ── 事务命令 ──────────────────────────────────────
+                } else if (!cmd_skip && cmd == "MULTI") {
+                    if (conn->in_transaction) {
+                        if (!safe_send(conn, "-ERR MULTI calls can not be nested\r\n", 36)) return;
+                    } else {
+                        conn->in_transaction = true;
+                        conn->queued_commands.clear();
+                        if (!safe_send(conn, "+OK\r\n", 5)) return;
+                    }
+
+                } else if (!cmd_skip && cmd == "DISCARD") {
+                    if (!conn->in_transaction) {
+                        if (!safe_send(conn, "-ERR DISCARD without MULTI\r\n", 28)) return;
+                    } else {
+                        conn->in_transaction = false;
+                        conn->queued_commands.clear();
+                        if (!safe_send(conn, "+OK\r\n", 5)) return;
+                    }
+
+                } else if (!cmd_skip && cmd == "EXEC") {
+                    if (!conn->in_transaction) {
+                        if (!safe_send(conn, "-ERR EXEC without MULTI\r\n", 25)) return;
+                    } else if (conn->queued_commands.empty()) {
+                        // 空事务 → 返回空数组
+                        conn->in_transaction = false;
+                        if (!safe_send(conn, "*0\r\n", 4)) return;
+                    } else {
+                        // ── 收集所有涉及的分片索引 ──
+                        std::set<int> shard_set;
+                        for (const auto& qargs : conn->queued_commands) {
+                            if (qargs.empty()) continue;
+                            std::string qcmd = qargs[0];
+                            std::transform(qcmd.begin(), qcmd.end(), qcmd.begin(), ::toupper);
+                            // 提取 key(s)
+                            if (qcmd == "MSET" && qargs.size() >= 3) {
+                                for (size_t i = 1; i < qargs.size(); i += 2)
+                                    shard_set.insert(db.shard_for(qargs[i]));
+                            } else if (qargs.size() >= 2 &&
+                                       (qcmd == "SET" || qcmd == "GET" || qcmd == "DEL" ||
+                                        qcmd == "EXPIRE" || qcmd == "TTL" || qcmd == "INCR" ||
+                                        qcmd == "INCRBY" || qcmd == "DECR" || qcmd == "DECRBY" ||
+                                        qcmd == "APPEND" || qcmd == "EXISTS" || qcmd == "MGET")) {
+                                for (size_t i = 1; i < qargs.size(); ++i)
+                                    shard_set.insert(db.shard_for(qargs[i]));
+                            }
+                        }
+
+                        // ── 排序后锁定所有分片（避免死锁）──
+                        std::vector<int> locked;
+                        for (int s : shard_set) {
+                            db.lock_shard(s);
+                            locked.push_back(s);
+                        }
+
+                        // ── 执行所有命令，收集 RESP 响应 ──
+                        std::vector<std::string> responses;
+                        std::vector<std::string> aof_lines;  // 写入类命令的 AOF 行
+
+                        for (const auto& qargs : conn->queued_commands) {
+                            if (qargs.empty()) {
+                                responses.push_back("-ERR empty command\r\n");
+                                continue;
+                            }
+                            std::string qcmd = qargs[0];
+                            std::transform(qcmd.begin(), qcmd.end(), qcmd.begin(), ::toupper);
+
+                            if (qcmd == "SET" && qargs.size() >= 3) {
+                                std::string key = qargs[1], val = qargs[2];
+                                long long expire_at = 0;
+                                if (qargs.size() >= 5) {
+                                    std::string et = qargs[3];
+                                    std::transform(et.begin(), et.end(), et.begin(), ::toupper);
+                                    if (et == "EX") {
+                                        long long sec = std::stoll(qargs[4]);
+                                        expire_at = current_time_ms() + sec * 1000;
+                                    }
+                                }
+                                int result = db.txn_insert_element(key, val, expire_at);
+                                if (result == 0) {
+                                    db.txn_update_memory_add(key, val);
+                                }
+                                aof_lines.push_back(make_aof_line("SET", key, val,
+                                    expire_at > 0 ? ("EX\t" + std::to_string((expire_at - current_time_ms())/1000)) : ""));
+                                responses.push_back("+OK\r\n");
+
+                            } else if (qcmd == "GET" && qargs.size() >= 2) {
+                                std::string val;
+                                if (db.txn_get_value(qargs[1], val)) {
+                                    responses.push_back("$" + std::to_string(val.size()) + "\r\n" + val + "\r\n");
+                                } else {
+                                    responses.push_back("$-1\r\n");
+                                }
+
+                            } else if (qcmd == "DEL" && qargs.size() >= 2) {
+                                int deleted = 0;
+                                for (size_t i = 1; i < qargs.size(); ++i) {
+                                    std::string old_val;
+                                    if (db.txn_read_value_for_size(qargs[i], old_val)) {
+                                        if (db.txn_delete_element(qargs[i])) {
+                                            db.txn_update_memory_sub(qargs[i], old_val);
+                                            aof_lines.push_back(make_aof_line("DEL", qargs[i]));
+                                            deleted++;
+                                        }
+                                    }
+                                }
+                                responses.push_back(":" + std::to_string(deleted) + "\r\n");
+
+                            } else if (qcmd == "EXPIRE" && qargs.size() >= 3) {
+                                long long sec = std::stoll(qargs[2]);
+                                long long new_expire = (sec > 0) ? (current_time_ms() + sec * 1000) : 0;
+                                bool ok = db.txn_set_expire(qargs[1], new_expire);
+                                if (ok) aof_lines.push_back(make_aof_line("EXPIRE", qargs[1], std::to_string(sec)));
+                                responses.push_back(ok ? ":1\r\n" : ":0\r\n");
+
+                            } else if (qcmd == "TTL" && qargs.size() >= 2) {
+                                int ttl = db.txn_get_ttl(qargs[1]);
+                                responses.push_back(":" + std::to_string(ttl) + "\r\n");
+
+                            } else if ((qcmd == "INCR" || qcmd == "INCRBY" || qcmd == "DECR" || qcmd == "DECRBY") && qargs.size() >= 2) {
+                                long long delta = 1;
+                                if (qcmd == "INCRBY" && qargs.size() >= 3) delta = std::stoll(qargs[2]);
+                                else if (qcmd == "DECR") delta = -1;
+                                else if (qcmd == "DECRBY" && qargs.size() >= 3) delta = -std::stoll(qargs[2]);
+                                std::string old_val;
+                                long long num = 0;
+                                if (db.txn_get_value(qargs[1], old_val)) {
+                                    try { num = std::stoll(old_val); }
+                                    catch (...) {
+                                        responses.push_back("-ERR value is not an integer\r\n");
+                                        continue;
+                                    }
+                                }
+                                num += delta;
+                                std::string new_val = std::to_string(num);
+                                db.txn_insert_element(qargs[1], new_val, 0);
+                                aof_lines.push_back(make_aof_line("SET", qargs[1], new_val));
+                                responses.push_back(":" + std::to_string(num) + "\r\n");
+
+                            } else if (qcmd == "APPEND" && qargs.size() >= 3) {
+                                std::string old_val;
+                                if (db.txn_get_value(qargs[1], old_val)) {
+                                    old_val += qargs[2];
+                                } else {
+                                    old_val = qargs[2];
+                                }
+                                db.txn_insert_element(qargs[1], old_val, 0);
+                                aof_lines.push_back(make_aof_line("SET", qargs[1], old_val));
+                                responses.push_back(":" + std::to_string(old_val.size()) + "\r\n");
+
+                            } else if (qcmd == "MSET" && qargs.size() >= 3 && qargs.size() % 2 == 1) {
+                                for (size_t i = 1; i < qargs.size(); i += 2) {
+                                    db.txn_insert_element(qargs[i], qargs[i + 1], 0);
+                                    aof_lines.push_back(make_aof_line("SET", qargs[i], qargs[i + 1]));
+                                }
+                                responses.push_back("+OK\r\n");
+
+                            } else if (qcmd == "MGET" && qargs.size() >= 2) {
+                                std::string resp = "*" + std::to_string(qargs.size() - 1) + "\r\n";
+                                for (size_t i = 1; i < qargs.size(); ++i) {
+                                    std::string val;
+                                    if (db.txn_get_value(qargs[i], val)) {
+                                        resp += "$" + std::to_string(val.size()) + "\r\n" + val + "\r\n";
+                                    } else {
+                                        resp += "$-1\r\n";
+                                    }
+                                }
+                                responses.push_back(resp);
+
+                            } else if (qcmd == "EXISTS" && qargs.size() >= 2) {
+                                int count = 0;
+                                for (size_t i = 1; i < qargs.size(); ++i) {
+                                    std::string dummy;
+                                    if (db.txn_get_value(qargs[i], dummy)) count++;
+                                }
+                                responses.push_back(":" + std::to_string(count) + "\r\n");
+
+                            } else {
+                                responses.push_back("-ERR command '" + qcmd + "' not supported in transaction\r\n");
+                            }
+                        }
+
+                        // ── 解锁分片（逆序）──
+                        for (auto it = locked.rbegin(); it != locked.rend(); ++it) {
+                            db.unlock_shard(*it);
+                        }
+
+                        // ── 批量写 AOF ──
+                        for (const auto& line : aof_lines) {
+                            aof.append(line);
+                            replication.broadcast_write(line);
+                        }
+
+                        // ── 构建数组响应 ──
+                        std::string array_resp = "*" + std::to_string(responses.size()) + "\r\n";
+                        for (const auto& r : responses) {
+                            array_resp += r;
+                        }
+
+                        conn->in_transaction = false;
+                        conn->queued_commands.clear();
+                        if (!safe_send(conn, array_resp.data(), array_resp.size())) return;
+                    }
+
                 } else if (!cmd_skip && cmd == "PONG") {
                     // 兼容某些客户端的 PONG 命令（无操作）
                     safe_send(conn, "+PONG\r\n", 7);
