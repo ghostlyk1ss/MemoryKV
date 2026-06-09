@@ -15,11 +15,19 @@
 #include <condition_variable>
 #include <atomic>
 #include <thread>
+#include <csignal>
 #include "sharded_skiplist.h"
 #include "thread_pool.h"
 #include "config.h"
 #include "metrics.h"
 #include "replication.h"
+
+// 全局信号标志（C 信号处理器中设置，main loop 中检查）
+static std::atomic<bool> g_shutdown_requested{false};
+
+static void shutdown_signal_handler(int) {
+    g_shutdown_requested.store(true, std::memory_order_release);
+}
 
 // ============================================================
 // AOF Writer：带缓冲区的异步追加写入器，解决并发写入的 Race Condition
@@ -171,6 +179,68 @@ private:
     Metrics metrics;                // 监控指标收集器
     ReplicationManager replication; // 主从复制管理器
 
+    // ── 优雅关闭 ──
+    std::atomic<bool> running_{true};
+    std::vector<ClientConn*> clients_;
+    std::mutex clients_mtx_;
+
+    void register_conn(ClientConn* conn) {
+        std::lock_guard<std::mutex> lock(clients_mtx_);
+        clients_.push_back(conn);
+    }
+
+    void unregister_conn(ClientConn* conn) {
+        std::lock_guard<std::mutex> lock(clients_mtx_);
+        auto it = std::find(clients_.begin(), clients_.end(), conn);
+        if (it != clients_.end()) clients_.erase(it);
+    }
+
+    // ── 优雅关闭：停止接受 → 通知客户端 → 排空 → 清理 ──
+    void graceful_shutdown() {
+        if (!quiet) std::cout << "\n[SHUTDOWN] 收到关闭信号，开始优雅退出..." << std::endl;
+
+        // 1. 关闭监听 socket，停止接受新连接
+        if (server_fd >= 0) {
+            close(server_fd);
+            server_fd = -1;
+            if (!quiet) std::cout << "[SHUTDOWN] 已停止接受新连接" << std::endl;
+        }
+
+        // 2. 通知所有现有客户端
+        {
+            std::lock_guard<std::mutex> lock(clients_mtx_);
+            for (auto* conn : clients_) {
+                if (conn && !conn->closed) {
+                    safe_send(conn, "-SHUTDOWN server is shutting down\r\n", 36);
+                }
+            }
+            if (!quiet) std::cout << "[SHUTDOWN] 已通知 " << clients_.size() << " 个客户端" << std::endl;
+        }
+
+        // 3. 关闭 epoll
+        if (ep_fd >= 0) {
+            close(ep_fd);
+            ep_fd = -1;
+        }
+
+        // 4. 关闭所有客户端连接
+        {
+            std::lock_guard<std::mutex> lock(clients_mtx_);
+            for (auto* conn : clients_) {
+                if (conn && !conn->closed) {
+                    close(conn->fd);
+                    conn->closed = true;
+                    delete conn;
+                }
+            }
+            clients_.clear();
+        }
+
+        if (!quiet) std::cout << "[SHUTDOWN] 所有连接已关闭，正在等待后台任务完成..." << std::endl;
+        // 注意：ThreadPool / AOFWriter / ReplicationManager 的析构函数
+        // 会在 ~KVServer 中自动完成排空和清理
+    }
+
     // 设置非阻塞 IO
     void set_nonblocking(int fd) {
         int flags = fcntl(fd, F_GETFL, 0);
@@ -250,6 +320,7 @@ private:
         metrics.conn_close();
         epoll_ctl(ep_fd, EPOLL_CTL_DEL, conn->fd, nullptr);
         close(conn->fd);
+        unregister_conn(conn);
         delete conn;
     }
 
@@ -461,8 +532,19 @@ private:
                     replication.handle_sync_request(conn->fd, db);
                     // 从 epoll 移除（fd 转交给 replication 管理，仅用于广播写入）
                     epoll_ctl(ep_fd, EPOLL_CTL_DEL, conn->fd, nullptr);
+                    unregister_conn(conn);
                     conn->closed = true;
                     return;  // 不关闭 fd，不记录 metrics
+
+                } else if (cmd == "SHUTDOWN") {
+                    // 优雅关闭：通知客户端后退出
+                    std::string save = (args.size() >= 2 && args[1] == "SAVE") ? "NOSAVE" : "SAVE";
+                    if (!safe_send(conn, "+OK shutting down...\r\n", 22)) return;
+                    running_ = false;
+                    // 立即停止 epoll (会在 start() 中触发 graceful_shutdown)
+                    close(ep_fd);
+                    ep_fd = -1;
+                    return;
 
                 } else if (!cmd_skip && cmd == "INFO") {
                     std::string info = metrics.generate_info(db.size());
@@ -582,15 +664,36 @@ public:
 
         if (!quiet) {
             std::cout << "KVServer 启动成功，监听端口: " << port << std::endl;
-            std::cout << "支持命令: SET, GET, DEL, EXISTS, TTL, EXPIRE, KEYS, DBSIZE, FLUSHDB, BGREWRITEAOF, PING" << std::endl;
+            std::cout << "支持命令: SET, GET, DEL, EXISTS, TTL, EXPIRE, KEYS, DBSIZE, FLUSHDB, BGREWRITEAOF, PING, SHUTDOWN" << std::endl;
             std::cout << "分片数: " << shard_count
                       << " | AOF: " << (aof_flush_interval_ms/1000.0) << "s / "
                       << aof_max_batch << "条刷新" << std::endl;
         }
 
+        // 注册信号处理器（SIGTERM=kill, SIGINT=Ctrl+C）
+        struct sigaction sa{};
+        sa.sa_handler = shutdown_signal_handler;
+        sa.sa_flags = 0;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT, &sa, nullptr);
+        // 忽略 SIGPIPE（防止向已关闭的 socket 写入时进程被杀）
+        signal(SIGPIPE, SIG_IGN);
+
         epoll_event events[1024];
-        while (true) {
-            int nfds = epoll_wait(ep_fd, events, 1024, -1);
+        while (running_) {
+            // 检查全局信号标志
+            if (g_shutdown_requested.load(std::memory_order_acquire)) {
+                running_ = false;
+                break;
+            }
+
+            int nfds = epoll_wait(ep_fd, events, 1024, 500);  // 500ms 超时，允许定期检查信号
+            if (nfds < 0) {
+                if (errno == EINTR) continue;  // 被信号中断，继续循环
+                break;
+            }
+
             for (int i = 0; i < nfds; ++i) {
                 if (events[i].data.fd == server_fd) {
                     // 处理新连接
@@ -602,6 +705,7 @@ public:
 
                         set_nonblocking(client_fd);
                         ClientConn* conn = new ClientConn(client_fd, ep_fd);
+                        register_conn(conn);
                         metrics.conn_accept();
                         epoll_event client_ev{};
                         client_ev.events = EPOLLIN;  // 水平触发，保证每次触发都能读到数据
@@ -615,5 +719,8 @@ public:
                 }
             }
         }
+
+        // ── 优雅关闭 ──
+        graceful_shutdown();
     }
 };
