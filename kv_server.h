@@ -61,6 +61,72 @@ inline std::vector<std::string> parse_aof_line(const std::string& line) {
     return fields;
 }
 
+// ── Glob 模式匹配（支持 *, ?, [abc], [a-z]） ──
+inline bool glob_match(const std::string& str, const std::string& pattern,
+                       size_t si = 0, size_t pi = 0) {
+    while (pi < pattern.size()) {
+        char pc = pattern[pi];
+
+        if (pc == '*') {
+            // 跳过连续的 *
+            while (pi < pattern.size() && pattern[pi] == '*') pi++;
+            if (pi == pattern.size()) return true;  // 末尾 * 匹配一切
+            // 尝试从 si 开始匹配剩余 pattern
+            for (size_t i = si; i <= str.size(); ++i) {
+                if (glob_match(str, pattern, i, pi)) return true;
+            }
+            return false;
+        }
+
+        if (pc == '?') {
+            if (si >= str.size()) return false;
+            si++; pi++;
+            continue;
+        }
+
+        if (pc == '[') {
+            if (si >= str.size()) return false;
+            pi++;  // 跳过 [
+            bool negate = false;
+            if (pi < pattern.size() && pattern[pi] == '^') { negate = true; pi++; }
+            if (pi < pattern.size() && pattern[pi] == ']') { negate = true; pi++; }  // [] 或 [^] 匹配字面 ]
+
+            bool matched = false;
+            while (pi < pattern.size() && pattern[pi] != ']') {
+                char range_start = pattern[pi++];
+                char range_end = range_start;
+                if (pi < pattern.size() && pattern[pi] == '-' && pi + 1 < pattern.size() && pattern[pi + 1] != ']') {
+                    pi++;  // 跳过 -
+                    range_end = pattern[pi++];
+                }
+                if (str[si] >= range_start && str[si] <= range_end) {
+                    matched = true;
+                    // 消费剩余字符类直到 ]
+                    while (pi < pattern.size() && pattern[pi] != ']') {
+                        if (pattern[pi] == '-' && pi + 1 < pattern.size() && pattern[pi + 1] != ']') pi += 2;
+                        else pi++;
+                    }
+                    break;
+                }
+            }
+            if (pi < pattern.size() && pattern[pi] == ']') pi++;
+            if (negate ? matched : !matched) return false;
+            si++;
+            continue;
+        }
+
+        if (pc == '\\' && pi + 1 < pattern.size()) {
+            pi++;  // 跳过反斜杠，匹配下一个字面字符
+            pc = pattern[pi];
+        }
+
+        // 普通字符匹配
+        if (si >= str.size() || str[si] != pc) return false;
+        si++; pi++;
+    }
+    return si == str.size();
+}
+
 // ============================================================
 // AOF Writer：带缓冲区的异步追加写入器，解决并发写入的 Race Condition
 // ============================================================
@@ -588,15 +654,18 @@ private:
 
                 } else if (!cmd_skip && cmd == "KEYS" && args.size() >= 2) {
                     auto all_keys = db.keys();
-                    // 简单模式匹配：仅支持 * (返回所有 key)
                     std::string pattern = args[1];
-                    std::string resp = "*" + std::to_string(all_keys.size()) + "\r\n";
+
+                    // 收集匹配的 key
+                    std::vector<std::string> matched;
                     for (const auto& k : all_keys) {
-                        if (pattern == "*" || k == pattern) {
-                            resp += "$" + std::to_string(k.size()) + "\r\n" + k + "\r\n";
-                        } else {
-                            // 不匹配则修正计数（简化实现，实际先过滤再计数更好）
-                        }
+                        if (glob_match(k, pattern)) matched.push_back(k);
+                    }
+
+                    // 构建 RESP 响应
+                    std::string resp = "*" + std::to_string(matched.size()) + "\r\n";
+                    for (const auto& k : matched) {
+                        resp += "$" + std::to_string(k.size()) + "\r\n" + k + "\r\n";
                     }
                     if (!safe_send(conn, resp.data(), resp.size())) return;
 
