@@ -21,6 +21,7 @@
 #include "config.h"
 #include "metrics.h"
 #include "replication.h"
+#include "pubsub.h"
 
 // 全局信号标志（C 信号处理器中设置，main loop 中检查）
 static std::atomic<bool> g_shutdown_requested{false};
@@ -59,72 +60,6 @@ inline std::vector<std::string> parse_aof_line(const std::string& line) {
         pos = tab + 1;
     }
     return fields;
-}
-
-// ── Glob 模式匹配（支持 *, ?, [abc], [a-z]） ──
-inline bool glob_match(const std::string& str, const std::string& pattern,
-                       size_t si = 0, size_t pi = 0) {
-    while (pi < pattern.size()) {
-        char pc = pattern[pi];
-
-        if (pc == '*') {
-            // 跳过连续的 *
-            while (pi < pattern.size() && pattern[pi] == '*') pi++;
-            if (pi == pattern.size()) return true;  // 末尾 * 匹配一切
-            // 尝试从 si 开始匹配剩余 pattern
-            for (size_t i = si; i <= str.size(); ++i) {
-                if (glob_match(str, pattern, i, pi)) return true;
-            }
-            return false;
-        }
-
-        if (pc == '?') {
-            if (si >= str.size()) return false;
-            si++; pi++;
-            continue;
-        }
-
-        if (pc == '[') {
-            if (si >= str.size()) return false;
-            pi++;  // 跳过 [
-            bool negate = false;
-            if (pi < pattern.size() && pattern[pi] == '^') { negate = true; pi++; }
-            if (pi < pattern.size() && pattern[pi] == ']') { negate = true; pi++; }  // [] 或 [^] 匹配字面 ]
-
-            bool matched = false;
-            while (pi < pattern.size() && pattern[pi] != ']') {
-                char range_start = pattern[pi++];
-                char range_end = range_start;
-                if (pi < pattern.size() && pattern[pi] == '-' && pi + 1 < pattern.size() && pattern[pi + 1] != ']') {
-                    pi++;  // 跳过 -
-                    range_end = pattern[pi++];
-                }
-                if (str[si] >= range_start && str[si] <= range_end) {
-                    matched = true;
-                    // 消费剩余字符类直到 ]
-                    while (pi < pattern.size() && pattern[pi] != ']') {
-                        if (pattern[pi] == '-' && pi + 1 < pattern.size() && pattern[pi + 1] != ']') pi += 2;
-                        else pi++;
-                    }
-                    break;
-                }
-            }
-            if (pi < pattern.size() && pattern[pi] == ']') pi++;
-            if (negate ? matched : !matched) return false;
-            si++;
-            continue;
-        }
-
-        if (pc == '\\' && pi + 1 < pattern.size()) {
-            pi++;  // 跳过反斜杠，匹配下一个字面字符
-            pc = pattern[pi];
-        }
-
-        // 普通字符匹配
-        if (si >= str.size() || str[si] != pc) return false;
-        si++; pi++;
-    }
-    return si == str.size();
 }
 
 // ============================================================
@@ -268,6 +203,7 @@ struct ClientConn {
     std::string read_buf;   // 跨 recv 调用的累积缓冲区
     int ep_fd;              // 所属 epoll 实例（用于关闭时移除）
     bool closed = false;
+    bool in_pubsub = false; // 是否在订阅模式
 
     ClientConn(int f, int efd) : fd(f), ep_fd(efd) {}
 };
@@ -286,6 +222,7 @@ private:
     ThreadPool pool;                // 线程池处理具体业务逻辑
     Metrics metrics;                // 监控指标收集器
     ReplicationManager replication; // 主从复制管理器
+    PubSubManager pubsub;           // 发布/订阅管理器
 
     // ── 优雅关闭 ──
     std::atomic<bool> running_{true};
@@ -425,6 +362,7 @@ private:
     void close_conn(ClientConn* conn) {
         if (conn->closed) return;
         conn->closed = true;
+        pubsub.unsubscribe_all(conn->fd);  // 清理订阅
         metrics.conn_close();
         epoll_ctl(ep_fd, EPOLL_CTL_DEL, conn->fd, nullptr);
         close(conn->fd);
@@ -651,6 +589,83 @@ private:
                     replication.broadcast_write(line);
                     std::string r = ":" + std::to_string(old_val.size()) + "\r\n";
                     if (!safe_send(conn, r.data(), r.size())) return;
+
+                // ── 发布/订阅 ──
+                } else if (cmd == "SUBSCRIBE" && args.size() >= 2) {
+                    // 进入 pub/sub 模式
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        int count = pubsub.subscribe(args[i], conn->fd);
+                        // RESP 订阅确认: *3\r\n$9\r\nsubscribe\r\n$<ch>\r\n<ch>\r\n:<count>\r\n
+                        std::string resp = "*3\r\n$9\r\nsubscribe\r\n$"
+                            + std::to_string(args[i].size()) + "\r\n" + args[i] + "\r\n"
+                            + ":" + std::to_string(count) + "\r\n";
+                        if (!safe_send(conn, resp.data(), resp.size())) return;
+                    }
+                    conn->in_pubsub = true;
+
+                } else if (cmd == "UNSUBSCRIBE" && args.size() >= 2) {
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        int count = pubsub.unsubscribe(args[i], conn->fd);
+                        std::string resp = "*3\r\n$11\r\nunsubscribe\r\n$"
+                            + std::to_string(args[i].size()) + "\r\n" + args[i] + "\r\n"
+                            + ":" + std::to_string(count) + "\r\n";
+                        if (!safe_send(conn, resp.data(), resp.size())) return;
+                    }
+                    // 如果退订了所有频道，退出 pub/sub 模式
+                    if (pubsub.client_channels(conn->fd).empty()) {
+                        conn->in_pubsub = false;
+                    }
+
+                } else if (cmd == "UNSUBSCRIBE" && args.size() == 1) {
+                    // 退订所有频道
+                    pubsub.unsubscribe_all(conn->fd);
+                    std::string resp = "*3\r\n$11\r\nunsubscribe\r\n$0\r\n\r\n:0\r\n";
+                    safe_send(conn, resp.data(), resp.size());
+                    conn->in_pubsub = false;
+
+                } else if (cmd == "PUBLISH" && args.size() >= 3) {
+                    // 发布消息：非阻塞，返回接收者数量
+                    int delivered = pubsub.publish(args[1], args[2],
+                        [this](int fd, const std::string& msg) -> bool {
+                            // 通过 epoll 找到对应的 ClientConn 发送
+                            // 简化：遍历 clients_ 查找匹配 fd
+                            std::lock_guard<std::mutex> lock(clients_mtx_);
+                            for (auto* c : clients_) {
+                                if (c && c->fd == fd && !c->closed) {
+                                    return safe_send(c, msg.data(), msg.size());
+                                }
+                            }
+                            return false;
+                        });
+                    std::string r = ":" + std::to_string(delivered) + "\r\n";
+                    if (!safe_send(conn, r.data(), r.size())) return;
+
+                } else if (cmd == "PSUBSCRIBE" && args.size() >= 2) {
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        pubsub.psubscribe(args[i], conn->fd);
+                        // 简化：用 subscribe 响应格式
+                        std::string resp = "*3\r\n$10\r\npsubscribe\r\n$"
+                            + std::to_string(args[i].size()) + "\r\n" + args[i] + "\r\n"
+                            + ":1\r\n";
+                        if (!safe_send(conn, resp.data(), resp.size())) return;
+                    }
+                    conn->in_pubsub = true;
+
+                } else if (cmd == "PUNSUBSCRIBE" && args.size() >= 2) {
+                    for (size_t i = 1; i < args.size(); ++i) {
+                        pubsub.punsubscribe(args[i], conn->fd);
+                        std::string resp = "*3\r\n$12\r\npunsubscribe\r\n$"
+                            + std::to_string(args[i].size()) + "\r\n" + args[i] + "\r\n"
+                            + ":0\r\n";
+                        if (!safe_send(conn, resp.data(), resp.size())) return;
+                    }
+
+                // ── pub/sub 模式限制 ──
+                } else if (conn->in_pubsub &&
+                           cmd != "PING" && cmd != "QUIT" && cmd != "PONG") {
+                    // 在订阅模式下，只允许订阅/退订/PING/QUIT 命令
+                    // 其他命令静默忽略（Redis 行为）
+                    if (!safe_send(conn, "-ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in subscriber mode\r\n", 81)) return;
 
                 } else if (!cmd_skip && cmd == "KEYS" && args.size() >= 2) {
                     auto all_keys = db.keys();
@@ -895,6 +910,7 @@ public:
             std::cout << "KVServer 启动成功，监听端口: " << port << std::endl;
             std::cout << "支持命令: SET, GET, DEL, EXISTS, TTL, EXPIRE, KEYS, DBSIZE, FLUSHDB, BGREWRITEAOF, PING, SHUTDOWN" << std::endl;
             std::cout << "          INCR, DECR, INCRBY, DECRBY, MSET, MGET, APPEND" << std::endl;
+            std::cout << "          SUBSCRIBE, UNSUBSCRIBE, PUBLISH, PSUBSCRIBE" << std::endl;
             std::cout << "分片数: " << shard_count
                       << " | AOF: " << (aof_flush_interval_ms/1000.0) << "s / "
                       << aof_max_batch << "条刷新" << std::endl;
