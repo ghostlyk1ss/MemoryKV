@@ -478,6 +478,102 @@ void test_metrics_connections() {
 }
 
 // ════════════════════════════════════════════════════════════
+//  测试 18: 事务 — ShardedSkipList 锁/解锁 基本 API
+// ════════════════════════════════════════════════════════════
+void test_txn_lock_unlock() {
+    TEST("事务 lock_shard / unlock_shard 基本 API");
+    ShardedSkipList ssl(16, 4);
+    int s1 = ssl.shard_for("key_a");
+    int s2 = ssl.shard_for("key_b");
+    ssl.lock_shard(s1);
+    ssl.unlock_shard(s1);
+    std::vector<int> shards = {s1, s2};
+    std::sort(shards.begin(), shards.end());
+    for (int s : shards) ssl.lock_shard(s);
+    for (auto it = shards.rbegin(); it != shards.rend(); ++it) ssl.unlock_shard(*it);
+    PASS();
+}
+
+void test_txn_basic_ops() {
+    TEST("事务 txn_insert / txn_get / txn_delete");
+    ShardedSkipList ssl(16, 4);
+    int s = ssl.shard_for("txn_key");
+    ssl.lock_shard(s);
+    int r = ssl.txn_insert_element("txn_key", "txn_val", 0);
+    CHECK(r == 0, "txn_insert 新 key 返回 0");
+    std::string val;
+    CHECK(ssl.txn_get_value("txn_key", val), "txn_get_value 成功");
+    CHECK(val == "txn_val", "值正确");
+    r = ssl.txn_insert_element("txn_key", "updated", 0);
+    CHECK(r == 1, "txn_insert 覆盖返回 1");
+    CHECK(ssl.txn_get_value("txn_key", val) && val == "updated", "覆盖后值更新");
+    CHECK(ssl.txn_delete_element("txn_key"), "删除成功");
+    CHECK(!ssl.txn_get_value("txn_key", val), "删除后读取失败");
+    ssl.unlock_shard(s);
+    CHECK(!ssl.get_value("txn_key", val), "锁外也为空");
+    PASS();
+}
+
+void test_txn_expire() {
+    TEST("事务 txn_set_expire / txn_get_ttl");
+    ShardedSkipList ssl(16, 4);
+    int s = ssl.shard_for("eperm");
+    ssl.lock_shard(s);
+    ssl.txn_insert_element("eperm", "v", 0);
+    CHECK(ssl.txn_get_ttl("eperm") == -1, "永不过期");
+    long long expire_at = current_time_ms() + 50000;
+    CHECK(ssl.txn_set_expire("eperm", expire_at), "set_expire 成功");
+    CHECK(ssl.txn_get_ttl("eperm") > 0, "TTL > 0");
+    CHECK(ssl.txn_set_expire("eperm", 0), "取消过期");
+    CHECK(ssl.txn_get_ttl("eperm") == -1, "取消后永不过期");
+    ssl.unlock_shard(s);
+    PASS();
+}
+
+void test_txn_cross_shard() {
+    TEST("事务 跨分片原子性");
+    ShardedSkipList ssl(16, 4);
+    int s1 = -1, s2 = -1;
+    for (int i = 0; i < 100; ++i) {
+        int si = ssl.shard_for("cross_" + std::to_string(i));
+        if (s1 < 0) s1 = si;
+        else if (si != s1) { s2 = si; break; }
+    }
+    CHECK(s2 >= 0, "找到两个不同分片");
+    std::vector<int> shards = {s1, s2};
+    std::sort(shards.begin(), shards.end());
+    for (int s : shards) ssl.lock_shard(s);
+    ssl.txn_insert_element("cross_a", "val_a", 0);
+    ssl.txn_insert_element("cross_b", "val_b", 0);
+    std::string v;
+    CHECK(ssl.txn_get_value("cross_a", v) && v == "val_a", "shard A 可见");
+    CHECK(ssl.txn_get_value("cross_b", v) && v == "val_b", "shard B 可见");
+    for (auto it = shards.rbegin(); it != shards.rend(); ++it) ssl.unlock_shard(*it);
+    CHECK(ssl.get_value("cross_a", v) && v == "val_a", "锁外 A 可见");
+    CHECK(ssl.get_value("cross_b", v) && v == "val_b", "锁外 B 可见");
+    PASS();
+}
+
+void test_txn_memory() {
+    TEST("事务 内存统计");
+    ShardedSkipList ssl(16, 4);
+    size_t before = ssl.used_memory();
+    int s = ssl.shard_for("memtest");
+    ssl.lock_shard(s);
+    ssl.txn_insert_element("memtest", "memory_value", 0);
+    ssl.txn_update_memory_add("memtest", "memory_value");
+    ssl.unlock_shard(s);
+    size_t after = ssl.used_memory();
+    CHECK(after > before, "插入后内存增加");
+    ssl.lock_shard(s);
+    ssl.txn_delete_element("memtest");
+    ssl.txn_update_memory_sub("memtest", "memory_value");
+    ssl.unlock_shard(s);
+    CHECK(ssl.used_memory() <= before, "删除后内存恢复");
+    PASS();
+}
+
+// ════════════════════════════════════════════════════════════
 //  main
 // ════════════════════════════════════════════════════════════
 int main() {
@@ -502,6 +598,11 @@ int main() {
     test_metrics_basic();
     test_metrics_slowlog();
     test_metrics_connections();
+    test_txn_lock_unlock();
+    test_txn_basic_ops();
+    test_txn_expire();
+    test_txn_cross_shard();
+    test_txn_memory();
 
     std::cout << "\n═══════════════════════════════════════════\n";
     std::cout << "  通过: " << g_passed << " / " << (g_passed + g_failed) << "\n";

@@ -38,9 +38,27 @@ private:
     std::atomic<size_t> used_memory_{0}; // 近似占用（key+value+开销）
     EvictionPolicy eviction_policy_ = EvictionPolicy::NOEVICTION;
 
+public:
+    // ── 分片索引查询（供事务等外部使用）──
+    int shard_for(const std::string& key) const {
+        return std::hash<std::string>{}(key) % num_shards;
+    }
+
+    // ── 事务用：直接锁定分片（调用者负责管理锁生命周期）──
+    void lock_shard(int idx) {
+        shards[idx]->mtx.lock();  // shared_mutex 独占锁
+    }
+
+    void unlock_shard(int idx) {
+        shards[idx]->mtx.unlock();
+    }
+
+    int num_shards_count() const { return num_shards; }
+
+private:
     // 计算 key 所属的分片索引
     inline int _shard(const std::string& key) const {
-        return std::hash<std::string>{}(key) % num_shards;
+        return shard_for(key);
     }
 
     // 估算一个键值对的内存开销
@@ -151,6 +169,45 @@ public:
 
     bool set_expire(const std::string& key, long long seconds) {
         return shards[_shard(key)]->set_expire(key, seconds);
+    }
+
+    // ════════════════════════════════════════════════════════
+    //  事务 API：调用者负责持有分片的 mtx 锁
+    //  用于 MULTI/EXEC 的原子批量执行
+    // ════════════════════════════════════════════════════════
+
+    int txn_insert_element(const std::string& key, const std::string& value,
+                           long long expire_at = 0) {
+        return shards[_shard(key)]->_insert_impl(key, value, expire_at);
+    }
+
+    bool txn_get_value(const std::string& key, std::string& out_value) {
+        return shards[_shard(key)]->_get_impl(key, out_value);
+    }
+
+    bool txn_delete_element(const std::string& key) {
+        return shards[_shard(key)]->_delete_impl(key);
+    }
+
+    int txn_get_ttl(const std::string& key) {
+        return shards[_shard(key)]->_get_ttl_impl(key);
+    }
+
+    bool txn_set_expire(const std::string& key, long long new_expire) {
+        return shards[_shard(key)]->_set_expire_impl(key, new_expire);
+    }
+
+    // ── 事务用内存管理辅助 ──
+    bool txn_read_value_for_size(const std::string& key, std::string& out_value) {
+        return shards[_shard(key)]->_get_impl(key, out_value);
+    }
+
+    void txn_update_memory_add(const std::string& key, const std::string& value) {
+        used_memory_.fetch_add(estimate_entry(key, value));
+    }
+
+    void txn_update_memory_sub(const std::string& key, const std::string& value) {
+        used_memory_.fetch_sub(estimate_entry(key, value));
     }
 
     std::vector<std::string> keys() {
