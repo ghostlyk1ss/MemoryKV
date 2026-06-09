@@ -30,3 +30,7 @@ target_link_libraries(test_kv PRIVATE memorykv)
 # Convenience: ctest integration
 enable_testing()
 add_test(NAME test_kv COMMAND test_kv)
+
+# ── Sentinel ─────────────────────────────────────────────────
+add_executable(memory_kv_sentinel sentinel_main.cpp)
+target_link_libraries(memory_kv_sentinel PRIVATE memorykv)

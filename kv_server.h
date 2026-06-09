@@ -728,6 +728,31 @@ private:
 
                 } else if (!cmd_skip && cmd == "INFO") {
                     std::string info = metrics.generate_info(db.size());
+                    // 追加复制信息（Sentinel 用）
+                    {
+                        std::ostringstream repl;
+                        repl << "\r\n# Replication\r\n";
+                        if (replication.is_slave) {
+                            repl << "role:slave\r\n";
+                            repl << "master_host:" << replication.master_host << "\r\n";
+                            repl << "master_port:" << replication.master_port << "\r\n";
+                            repl << "master_link_status:"
+                                 << (replication.sync_done ? "up" : "down") << "\r\n";
+                        } else {
+                            repl << "role:master\r\n";
+                            int sc = replication.slave_count();
+                            repl << "connected_slaves:" << sc << "\r\n";
+                            // Sentinel 发现用：输出所有从节点信息
+                            // 格式: slave0:ip=...,port=...,state=online,offset=...
+                            // 注意：当前不跟踪 offset，填 0
+                            for (int i = 0; i < sc; ++i) {
+                                repl << "slave" << i << ":ip=127.0.0.1,port="
+                                     << "0"  // 当前不跟踪每个 slave 的端口
+                                     << ",state=online,offset=0\r\n";
+                            }
+                        }
+                        info += repl.str();
+                    }
                     // 追加内存信息
                     {
                         std::ostringstream mem;
