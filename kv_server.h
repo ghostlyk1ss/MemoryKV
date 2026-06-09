@@ -22,6 +22,7 @@
 #include "metrics.h"
 #include "replication.h"
 #include "pubsub.h"
+#include "cluster.h"
 
 // 全局信号标志（C 信号处理器中设置，main loop 中检查）
 static std::atomic<bool> g_shutdown_requested{false};
@@ -223,6 +224,7 @@ private:
     Metrics metrics;                // 监控指标收集器
     ReplicationManager replication; // 主从复制管理器
     PubSubManager pubsub;           // 发布/订阅管理器
+    ClusterState cluster;           // Redis Cluster 分片管理
 
     // ── 优雅关闭 ──
     std::atomic<bool> running_{true};
@@ -390,6 +392,14 @@ private:
         return true;
     }
 
+    // ── 集群 slot 检查：返回空串=本节点负责，否则返回 MOVED 重定向 ──
+    std::string check_cluster_slot(const std::string& key) {
+        if (!cluster.is_enabled()) return "";
+        int slot = cluster.key_slot(key);
+        if (cluster.slot_is_mine(slot)) return "";
+        return cluster.moved_redirect(slot);
+    }
+
     // 处理客户端请求的核心逻辑
     void handle_client(ClientConn* conn) {
         if (conn->closed) return;
@@ -458,6 +468,11 @@ private:
                 }
 
                 if (!cmd_skip && cmd == "SET" && args.size() >= 3) {
+                    std::string redirect = check_cluster_slot(args[1]);
+                    if (!redirect.empty()) {
+                        safe_send(conn, redirect.data(), redirect.size());
+                        continue;
+                    }
                     std::string key = args[1], val = args[2];
                     long long ttl_ms = 0;
                     if (args.size() >= 5) {
@@ -477,6 +492,11 @@ private:
                     if (!safe_send(conn, "+OK\r\n", 5)) return;
 
                 } else if (!cmd_skip && cmd == "GET" && args.size() >= 2) {
+                    std::string redirect = check_cluster_slot(args[1]);
+                    if (!redirect.empty()) {
+                        safe_send(conn, redirect.data(), redirect.size());
+                        continue;
+                    }
                     std::string val;
                     if (db.get_value(args[1], val)) {
                         std::string r = "$" + std::to_string(val.size()) + "\r\n" + val + "\r\n";
@@ -732,14 +752,78 @@ private:
                     return;  // 不关闭 fd，不记录 metrics
 
                 } else if (cmd == "SHUTDOWN") {
-                    // 优雅关闭：通知客户端后退出
-                    std::string save = (args.size() >= 2 && args[1] == "SAVE") ? "NOSAVE" : "SAVE";
-                    if (!safe_send(conn, "+OK shutting down...\r\n", 22)) return;
+                    // ... existing shutdown code ...
                     running_ = false;
-                    // 立即停止 epoll (会在 start() 中触发 graceful_shutdown)
                     close(ep_fd);
                     ep_fd = -1;
                     return;
+
+                // ── 集群命令 ──
+                } else if (cmd == "CLUSTER" && args.size() >= 2) {
+                    std::string sub = args[1];
+                    std::transform(sub.begin(), sub.end(), sub.begin(), ::toupper);
+
+                    if (sub == "MYID") {
+                        std::string id = cluster.is_enabled() ? cluster.my_id() : "null";
+                        std::string r = "$" + std::to_string(id.size()) + "\r\n" + id + "\r\n";
+                        safe_send(conn, r.data(), r.size());
+
+                    } else if (sub == "INFO") {
+                        std::string info = cluster.cluster_info();
+                        std::string r = "$" + std::to_string(info.size()) + "\r\n" + info + "\r\n";
+                        safe_send(conn, r.data(), r.size());
+
+                    } else if (sub == "NODES") {
+                        std::string nodes = cluster.cluster_nodes();
+                        std::string r = "$" + std::to_string(nodes.size()) + "\r\n" + nodes + "\r\n";
+                        safe_send(conn, r.data(), r.size());
+
+                    } else if (sub == "SLOTS") {
+                        std::string slots = cluster.cluster_slots();
+                        // 返回数组格式（每行一个元素）
+                        std::istringstream ss(slots);
+                        std::string line;
+                        std::vector<std::string> lines;
+                        while (std::getline(ss, line)) {
+                            if (!line.empty()) lines.push_back(line);
+                        }
+                        std::string r = "*" + std::to_string(lines.size()) + "\r\n";
+                        for (const auto& l : lines) {
+                            r += "$" + std::to_string(l.size()) + "\r\n" + l + "\r\n";
+                        }
+                        safe_send(conn, r.data(), r.size());
+
+                    } else if (sub == "KEYSLOT" && args.size() >= 3) {
+                        int slot = cluster.key_slot(args[2]);
+                        std::string r = ":" + std::to_string(slot) + "\r\n";
+                        safe_send(conn, r.data(), r.size());
+
+                    } else if (sub == "ADDSLOTS" && args.size() >= 3) {
+                        std::string result;
+                        for (size_t i = 2; i < args.size(); ++i) {
+                            // 支持范围: "0-100" 或单个 "5000"
+                            std::string slot_spec = args[i];
+                            size_t dash = slot_spec.find('-');
+                            if (dash != std::string::npos) {
+                                int start = std::stoi(slot_spec.substr(0, dash));
+                                int end = std::stoi(slot_spec.substr(dash + 1));
+                                result = cluster.add_slots(start, end);
+                            } else {
+                                result = cluster.add_slots(std::stoi(slot_spec));
+                            }
+                            if (!result.empty() && result[0] == '-') break;
+                        }
+                        safe_send(conn, result.data(), result.size());
+
+                    } else if (sub == "MEET" && args.size() >= 4) {
+                        std::string host = args[2];
+                        int port = std::stoi(args[3]);
+                        std::string result = cluster.meet(host, port);
+                        safe_send(conn, result.data(), result.size());
+
+                    } else {
+                        safe_send(conn, "-ERR unknown cluster subcommand\r\n", 34);
+                    }
 
                 } else if (!cmd_skip && cmd == "INFO") {
                     std::string info = metrics.generate_info(db.size());
@@ -864,6 +948,11 @@ public:
         // 如果配置了 --slaveof，启动从节点模式
         if (cfg.slaveof_port > 0) {
             replication.start_slave(cfg.slaveof_host, cfg.slaveof_port, db);
+        }
+
+        // 启用集群模式
+        if (cfg.cluster_port > 0) {
+            cluster.enable(cfg.cluster_port);
         }
     }
 

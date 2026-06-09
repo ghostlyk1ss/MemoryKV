@@ -48,6 +48,9 @@ struct Config {
     long long max_memory = 0;            // 0 = 不限制（单位：字节）
     std::string eviction_policy = "noeviction";  // noeviction | allkeys-lru | allkeys-random
 
+    // ── 集群 ──
+    int cluster_port = 0;                // 0 = 不启用集群模式
+
     // ════════════════════════════════════════════════════════
     //  命令行解析
     // ════════════════════════════════════════════════════════
@@ -79,6 +82,8 @@ struct Config {
                 max_memory = parse_memory_size(argv[++i]);
             } else if (arg == "--eviction-policy" && i + 1 < argc) {
                 eviction_policy = argv[++i];
+            } else if (arg == "--cluster-port" && i + 1 < argc) {
+                cluster_port = std::stoi(argv[++i]);
             } else if (arg == "--help" || arg == "-h") {
                 print_help();
                 std::exit(0);
@@ -174,6 +179,7 @@ private:
         else if (key == "quiet")        quiet = (val == "true" || val == "1");
         else if (key == "max_memory")   max_memory = parse_memory_size(val);
         else if (key == "eviction_policy") eviction_policy = val;
+        else if (key == "cluster_port") cluster_port = std::stoi(val);
         else if (key == "slaveof") {
             size_t colon = val.find(':');
             if (colon != std::string::npos) {
